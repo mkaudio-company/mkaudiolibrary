@@ -10,18 +10,15 @@
 use std::collections::hash_map::DefaultHasher;
 use std::ffi::CString;
 use std::hash::{Hash, Hasher};
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, AtomicU32, Ordering},
-};
+use std::sync::Arc;
 
 use alsa::device_name::HintIter;
 use alsa::pcm::{Access, Format, HwParams, PCM};
 use alsa::{Direction, ValueOr};
 
 use super::{
-    AudioCallback, Backend, DeviceInfo, MKAudioError, MKAudioResult, SampleFormat, StreamOptions,
-    StreamParameters, StreamState, StreamStatus, invoke_callback,
+    AudioCallback, Backend, DeviceInfo, MKAudioError, MKAudioResult, SampleFormat, SharedStream,
+    StreamOptions, StreamParameters, StreamState, StreamStatus,
 };
 
 fn device_key(name: &str) -> usize {
@@ -69,6 +66,17 @@ fn find_device(key: usize) -> MKAudioResult<EnumeratedDevice> {
         .ok_or_else(|| MKAudioError::InvalidDevice(format!("Device {} not found", key)))
 }
 
+/// Key of ALSA's "default" device, else of the first one that isn't limited to
+/// the `unwanted` direction.
+fn default_device(unwanted: Direction) -> usize {
+    let devices = enumerate_all();
+    devices
+        .iter()
+        .find(|d| d.name == "default")
+        .or_else(|| devices.iter().find(|d| d.direction != Some(unwanted)))
+        .map_or(0, |d| d.key)
+}
+
 /// Best-effort channel-count probe: opens the device just long enough to
 /// read its hardware parameter ranges, then closes it again. Devices that
 /// are busy (already open elsewhere) report 0 rather than failing the whole
@@ -99,8 +107,9 @@ fn open_configured(
             .map_err(|e| MKAudioError::DriverError(format!("HwParams::any failed: {}", e)))?;
         hwp.set_access(Access::RWInterleaved)
             .map_err(|e| MKAudioError::DriverError(format!("set_access failed: {}", e)))?;
-        hwp.set_format(Format::float64())
-            .map_err(|e| MKAudioError::DriverError(format!("set_format(float64) failed: {}", e)))?;
+        // Must match the `io_f32` access in `audio_thread`.
+        hwp.set_format(Format::float())
+            .map_err(|e| MKAudioError::DriverError(format!("set_format(float) failed: {}", e)))?;
         hwp.set_channels(channels as u32).map_err(|e| {
             MKAudioError::DriverError(format!("set_channels({}) failed: {}", channels, e))
         })?;
@@ -138,7 +147,6 @@ struct AudioThreadConfig {
     playback_channels: usize,
     capture_channels: usize,
     period_frames: usize,
-    sample_rate: usize,
 }
 
 /// Runs the blocking read/write loop, then hands the PCM handles back to
@@ -151,16 +159,13 @@ fn audio_thread(
     playback: Option<PCM>,
     capture: Option<PCM>,
     config: AudioThreadConfig,
-    callback: Arc<Mutex<Option<AudioCallback>>>,
-    running: Arc<AtomicBool>,
-    stream_time_bits: Arc<AtomicU32>,
+    shared: Arc<SharedStream>,
     return_tx: std::sync::mpsc::Sender<(Option<PCM>, Option<PCM>)>,
 ) {
     let AudioThreadConfig {
         playback_channels,
         capture_channels,
         period_frames,
-        sample_rate,
     } = config;
 
     if let Some(c) = &capture {
@@ -173,7 +178,7 @@ fn audio_thread(
     let mut input_buf = vec![0.0f32; period_frames * capture_channels];
     let mut output_buf = vec![0.0f32; period_frames * playback_channels];
 
-    while running.load(Ordering::SeqCst) {
+    while shared.is_running() {
         if let (Some(io), Some(pcm)) = (&capture_io, &capture)
             && let Err(e) = io.readi(&mut input_buf)
         {
@@ -183,19 +188,11 @@ fn audio_thread(
             continue;
         }
 
-        let stream_time = f32::from_bits(stream_time_bits.load(Ordering::Relaxed));
-        invoke_callback(
-            &callback,
-            &running,
+        shared.render(
             &mut output_buf,
             &input_buf,
             period_frames,
-            stream_time,
             StreamStatus::default(),
-        );
-        stream_time_bits.store(
-            (stream_time + period_frames as f32 / sample_rate as f32).to_bits(),
-            Ordering::Relaxed,
         );
 
         if let (Some(io), Some(pcm)) = (&playback_io, &playback)
@@ -215,7 +212,7 @@ fn audio_thread(
     if let Some(c) = &capture {
         let _ = c.drop();
     }
-    running.store(false, Ordering::SeqCst);
+    shared.set_running(false);
 
     let _ = return_tx.send((playback, capture));
 }
@@ -226,12 +223,9 @@ pub(crate) struct AlsaBackend {
     capture: Option<PCM>,
     playback_channels: usize,
     capture_channels: usize,
-    sample_rate: usize,
     buffer_frames: usize,
     number_of_buffers: usize,
-    callback: Arc<Mutex<Option<AudioCallback>>>,
-    running: Arc<AtomicBool>,
-    stream_time_bits: Arc<AtomicU32>,
+    shared: Arc<SharedStream>,
     thread_handle: Option<std::thread::JoinHandle<()>>,
     return_rx: Option<std::sync::mpsc::Receiver<(Option<PCM>, Option<PCM>)>>,
 }
@@ -244,12 +238,9 @@ impl AlsaBackend {
             capture: None,
             playback_channels: 0,
             capture_channels: 0,
-            sample_rate: 44100,
             buffer_frames: 256,
             number_of_buffers: 4,
-            callback: Arc::new(Mutex::new(None)),
-            running: Arc::new(AtomicBool::new(false)),
-            stream_time_bits: Arc::new(AtomicU32::new(0)),
+            shared: Arc::new(SharedStream::default()),
             thread_handle: None,
             return_rx: None,
         }
@@ -285,36 +276,16 @@ impl Backend for AlsaBackend {
             is_default_input: device.name == "default",
             sample_rates: vec![44100, 48000, 96000],
             preferred_sample_rate: 48000,
-            native_formats: vec![SampleFormat::Float32, SampleFormat::Float64],
+            native_formats: vec![SampleFormat::Float32],
         })
     }
 
     fn default_output_device(&self) -> usize {
-        enumerate_all()
-            .into_iter()
-            .find(|d| d.name == "default")
-            .map(|d| d.key)
-            .or_else(|| {
-                enumerate_all()
-                    .into_iter()
-                    .find(|d| d.direction != Some(Direction::Capture))
-                    .map(|d| d.key)
-            })
-            .unwrap_or(0)
+        default_device(Direction::Capture)
     }
 
     fn default_input_device(&self) -> usize {
-        enumerate_all()
-            .into_iter()
-            .find(|d| d.name == "default")
-            .map(|d| d.key)
-            .or_else(|| {
-                enumerate_all()
-                    .into_iter()
-                    .find(|d| d.direction != Some(Direction::Playback))
-                    .map(|d| d.key)
-            })
-            .unwrap_or(0)
+        default_device(Direction::Playback)
     }
 
     fn open_stream(
@@ -368,13 +339,10 @@ impl Backend for AlsaBackend {
 
         self.playback = playback;
         self.capture = capture;
-        self.sample_rate = sample_rate;
         self.buffer_frames = actual_frames;
         self.number_of_buffers = options.number_of_buffers.max(4);
         self.state = StreamState::Stopped;
-        self.stream_time_bits
-            .store(0.0f32.to_bits(), Ordering::SeqCst);
-        *self.callback.lock().unwrap() = Some(callback);
+        self.shared.open(callback, sample_rate);
 
         Ok(actual_frames)
     }
@@ -399,37 +367,21 @@ impl Backend for AlsaBackend {
         let playback = self.playback.take();
         let capture = self.capture.take();
 
-        self.running.store(true, Ordering::SeqCst);
+        self.shared.set_running(true);
         self.state = StreamState::Running;
 
-        let callback = self.callback.clone();
-        let running = self.running.clone();
-        let stream_time_bits = self.stream_time_bits.clone();
-        let playback_channels = self.playback_channels;
-        let capture_channels = self.capture_channels;
-        let period_frames = self.buffer_frames;
-        let sample_rate = self.sample_rate;
-
+        let shared = self.shared.clone();
         let (return_tx, return_rx) = std::sync::mpsc::channel();
         self.return_rx = Some(return_rx);
 
         let config = AudioThreadConfig {
-            playback_channels,
-            capture_channels,
-            period_frames,
-            sample_rate,
+            playback_channels: self.playback_channels,
+            capture_channels: self.capture_channels,
+            period_frames: self.buffer_frames,
         };
 
         self.thread_handle = Some(std::thread::spawn(move || {
-            audio_thread(
-                playback,
-                capture,
-                config,
-                callback,
-                running,
-                stream_time_bits,
-                return_tx,
-            );
+            audio_thread(playback, capture, config, shared, return_tx);
         }));
 
         Ok(())
@@ -440,7 +392,7 @@ impl Backend for AlsaBackend {
             return Err(MKAudioError::InvalidUse("Stream is not running".into()));
         }
 
-        self.running.store(false, Ordering::SeqCst);
+        self.shared.set_running(false);
         if let Some(handle) = self.thread_handle.take() {
             let _ = handle.join();
         }
@@ -476,15 +428,15 @@ impl Backend for AlsaBackend {
         self.playback = None;
         self.capture = None;
         self.state = StreamState::Closed;
-        *self.callback.lock().unwrap() = None;
+        self.shared.close();
     }
 
     fn is_running(&self) -> bool {
-        self.state == StreamState::Running
+        self.state == StreamState::Running && self.shared.is_running()
     }
 
     fn stream_time(&self) -> f32 {
-        f32::from_bits(self.stream_time_bits.load(Ordering::SeqCst))
+        self.shared.time()
     }
 
     fn latency_samples(&self) -> usize {

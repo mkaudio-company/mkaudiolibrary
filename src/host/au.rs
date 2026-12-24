@@ -8,9 +8,10 @@
 //! callback as needed, exactly like a realtime AUHAL host would, just
 //! without a hardware clock behind it.
 //!
-//! Audio is exchanged in **non-interleaved** 64-bit float form (one
-//! `AudioBuffer` per channel), matching `AudioIO`'s planar `Vec<Buffer<f32>>`
-//! layout directly with no interleave/deinterleave copy.
+//! Audio is exchanged in **non-interleaved** 32-bit float form (one
+//! `AudioBuffer` per channel), matching `AudioIO`'s planar layout directly
+//! with no interleave/deinterleave copy, or in 64-bit float form for the AUs
+//! that accept nothing else.
 
 use std::ffi::c_void;
 
@@ -19,6 +20,7 @@ use coreaudio_sys::*;
 use crate::macos_util::cfstring_to_string;
 use crate::processor::AudioIO;
 
+use super::bridge::{ChannelBridge, SampleWidth};
 use super::{HostError, HostResult, HostedPlugin, PluginDescriptor, PluginFormat};
 
 fn check(status: OSStatus, what: &str) -> HostResult<()> {
@@ -149,21 +151,10 @@ fn query_channels(unit: AudioUnit, scope: AudioUnitScope, element: AudioUnitElem
     }
 }
 
-/// 32-bit float is tried first (matches this library's native sample type,
-/// avoiding a conversion copy, and is what most third-party AUs actually
-/// implement); 64-bit float is the fallback for the AUs that reject it.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SampleWidth {
-    F64,
-    F32,
-}
-
-impl SampleWidth {
-    fn bytes(self) -> usize {
-        match self {
-            SampleWidth::F64 => 8,
-            SampleWidth::F32 => 4,
-        }
+fn sample_bytes(width: SampleWidth) -> usize {
+    match width {
+        SampleWidth::F32 => std::mem::size_of::<f32>(),
+        SampleWidth::F64 => std::mem::size_of::<f64>(),
     }
 }
 
@@ -172,7 +163,7 @@ fn make_noninterleaved_asbd(
     channels: usize,
     width: SampleWidth,
 ) -> AudioStreamBasicDescription {
-    let bytes = width.bytes() as UInt32;
+    let bytes = sample_bytes(width) as UInt32;
     AudioStreamBasicDescription {
         mSampleRate: sample_rate as Float64,
         mFormatID: kAudioFormatLinearPCM,
@@ -223,12 +214,11 @@ fn alloc_buffer_list_storage(channels: usize) -> Vec<u64> {
 }
 
 /// Shared with the input render callback via `inRefCon`: updated right
-/// before each `AudioUnitRender` call in `process()` with pointers into
-/// that call's (and possibly f64-converted) input buffers, plus the
-/// negotiated sample width so the copy is byte-count-correct either way.
-/// `process()` isn't reentrant, so there's no concurrent access to guard against.
+/// before each `AudioUnitRender` call in `process()` with that call's input
+/// channels. `process()` isn't reentrant, so there's no concurrent access to
+/// guard against.
 struct InputContext {
-    channel_ptrs: Vec<*const u8>,
+    channel_ptrs: Vec<*mut c_void>,
     frames: usize,
     bytes_per_sample: usize,
 }
@@ -249,17 +239,15 @@ unsafe extern "C" fn au_input_proc(
         let num_buffers = (*io_data).mNumberBuffers as usize;
         let buffers = std::ptr::addr_of_mut!((*io_data).mBuffers) as *mut AudioBuffer;
 
-        for i in 0..num_buffers.min(ctx.channel_ptrs.len()) {
+        for i in 0..num_buffers {
             let dst = (*buffers.add(i)).mData as *mut u8;
             if dst.is_null() {
                 continue;
             }
 
-            let src = ctx.channel_ptrs[i];
-            if src.is_null() {
-                std::ptr::write_bytes(dst, 0, byte_len);
-            } else {
-                std::ptr::copy_nonoverlapping(src, dst, byte_len);
+            match ctx.channel_ptrs.get(i) {
+                Some(src) => std::ptr::copy_nonoverlapping(*src as *const u8, dst, byte_len),
+                None => std::ptr::write_bytes(dst, 0, byte_len),
             }
         }
 
@@ -274,18 +262,104 @@ pub(super) struct AuHosted {
     num_outputs: usize,
     name: String,
     vendor: String,
-    parameter_ids: Vec<AudioUnitParameterID>,
-    block_size: usize,
-    active: bool,
+    parameters: Vec<ParameterRef>,
     prepared: bool,
-    width: SampleWidth,
-    // Only populated (and used) when `width == SampleWidth::F64`: per-channel
-    // f32->f64 conversion scratch (this library's own buffers are f32; only
-    // an AU that rejects 32-bit float needs this), sized to `block_size`
-    // once `prepare()` runs.
-    input_scratch_f64: Vec<Vec<f64>>,
-    output_scratch_f64: Vec<Vec<f64>>,
+    bridge: Option<ChannelBridge>,
+    // Position on the plugin's timeline. AUs skip rendering, and return their
+    // last output again, when asked twice for the same time.
+    sample_time: Float64,
     output_storage: Vec<u64>,
+}
+
+/// A parameter with its native range, which hosts see as 0.0 to 1.0.
+struct ParameterRef {
+    id: AudioUnitParameterID,
+    min: AudioUnitParameterValue,
+    max: AudioUnitParameterValue,
+}
+
+/// Look up a parameter's description.
+fn parameter_info(unit: AudioUnit, id: AudioUnitParameterID) -> Option<AudioUnitParameterInfo> {
+    unsafe {
+        let mut info: AudioUnitParameterInfo = std::mem::zeroed();
+        let mut size = std::mem::size_of::<AudioUnitParameterInfo>() as UInt32;
+        let status = AudioUnitGetProperty(
+            unit,
+            kAudioUnitProperty_ParameterInfo as AudioUnitPropertyID,
+            kAudioUnitScope_Global as AudioUnitScope,
+            id,
+            &mut info as *mut _ as *mut c_void,
+            &mut size,
+        );
+        (status == 0).then_some(info)
+    }
+}
+
+/// Take a parameter's name out of its description, releasing it if needed.
+fn take_parameter_name(info: &AudioUnitParameterInfo) -> String {
+    unsafe {
+        if info.flags & kAudioUnitParameterFlag_HasCFNameString != 0 && !info.cfNameString.is_null()
+        {
+            let name = cfstring_to_string(info.cfNameString);
+            if info.flags & kAudioUnitParameterFlag_CFNameRelease != 0 {
+                CFRelease(info.cfNameString as CFTypeRef);
+            }
+            name
+        } else {
+            std::ffi::CStr::from_ptr(info.name.as_ptr())
+                .to_string_lossy()
+                .into_owned()
+        }
+    }
+}
+
+/// List a unit's global parameters.
+fn list_parameters(unit: AudioUnit) -> Vec<ParameterRef> {
+    let mut ids: Vec<AudioUnitParameterID>;
+    unsafe {
+        let mut size: UInt32 = 0;
+        if AudioUnitGetPropertyInfo(
+            unit,
+            kAudioUnitProperty_ParameterList as AudioUnitPropertyID,
+            kAudioUnitScope_Global as AudioUnitScope,
+            0,
+            &mut size,
+            std::ptr::null_mut(),
+        ) != 0
+        {
+            return Vec::new();
+        }
+        ids = vec![0; size as usize / std::mem::size_of::<AudioUnitParameterID>()];
+        if AudioUnitGetProperty(
+            unit,
+            kAudioUnitProperty_ParameterList as AudioUnitPropertyID,
+            kAudioUnitScope_Global as AudioUnitScope,
+            0,
+            ids.as_mut_ptr() as *mut c_void,
+            &mut size,
+        ) != 0
+        {
+            return Vec::new();
+        }
+    }
+    ids.into_iter()
+        .map(|id| match parameter_info(unit, id) {
+            Some(info) => {
+                // Releases the name, where the unit handed over ownership.
+                take_parameter_name(&info);
+                ParameterRef {
+                    id,
+                    min: info.minValue,
+                    max: info.maxValue,
+                }
+            }
+            None => ParameterRef {
+                id,
+                min: 0.0,
+                max: 1.0,
+            },
+        })
+        .collect()
 }
 
 // `unit` and `input_ctx_ptr` are only ever touched from whichever thread
@@ -335,9 +409,9 @@ pub(super) fn load(descriptor: &PluginDescriptor) -> HostResult<Box<dyn HostedPl
     let num_outputs = query_channels(unit, kAudioUnitScope_Output as AudioUnitScope, 0).max(1);
 
     let input_ctx_ptr = Box::into_raw(Box::new(InputContext {
-        channel_ptrs: vec![std::ptr::null(); num_inputs.max(1)],
+        channel_ptrs: Vec::with_capacity(num_inputs),
         frames: 0,
-        bytes_per_sample: 8,
+        bytes_per_sample: sample_bytes(SampleWidth::F32),
     }));
 
     Ok(Box::new(AuHosted {
@@ -347,13 +421,11 @@ pub(super) fn load(descriptor: &PluginDescriptor) -> HostResult<Box<dyn HostedPl
         num_outputs,
         name: descriptor.name.clone(),
         vendor: descriptor.vendor.clone(),
-        parameter_ids: Vec::new(),
-        block_size: 512,
-        active: false,
+        // May still be incomplete: refreshed once initialized.
+        parameters: list_parameters(unit),
         prepared: false,
-        width: SampleWidth::F32,
-        input_scratch_f64: Vec::new(),
-        output_scratch_f64: Vec::new(),
+        bridge: None,
+        sample_time: 0.0,
         output_storage: Vec::new(),
     }))
 }
@@ -372,77 +444,51 @@ impl HostedPlugin for AuHosted {
         self.num_outputs
     }
     fn num_parameters(&self) -> usize {
-        self.parameter_ids.len()
+        self.parameters.len()
     }
 
     fn parameter_name(&self, index: usize) -> String {
-        let Some(&param_id) = self.parameter_ids.get(index) else {
-            return String::new();
-        };
-
-        unsafe {
-            let mut info: AudioUnitParameterInfo = std::mem::zeroed();
-            let mut size = std::mem::size_of::<AudioUnitParameterInfo>() as UInt32;
-            if AudioUnitGetProperty(
-                self.unit,
-                kAudioUnitProperty_ParameterInfo as AudioUnitPropertyID,
-                kAudioUnitScope_Global as AudioUnitScope,
-                param_id,
-                &mut info as *mut _ as *mut c_void,
-                &mut size,
-            ) != 0
-            {
-                return String::new();
-            }
-
-            if info.flags & kAudioUnitParameterFlag_HasCFNameString != 0
-                && !info.cfNameString.is_null()
-            {
-                let name = cfstring_to_string(info.cfNameString);
-                if info.flags & kAudioUnitParameterFlag_CFNameRelease != 0 {
-                    CFRelease(info.cfNameString as CFTypeRef);
-                }
-                name
-            } else {
-                std::ffi::CStr::from_ptr(info.name.as_ptr())
-                    .to_string_lossy()
-                    .into_owned()
-            }
-        }
+        self.parameters
+            .get(index)
+            .and_then(|parameter| parameter_info(self.unit, parameter.id))
+            .map(|info| take_parameter_name(&info))
+            .unwrap_or_default()
     }
 
     fn get_parameter(&self, index: usize) -> f32 {
-        let Some(&param_id) = self.parameter_ids.get(index) else {
+        let Some(parameter) = self.parameters.get(index) else {
             return 0.0;
         };
-        unsafe {
-            let mut value: AudioUnitParameterValue = 0.0;
-            if AudioUnitGetParameter(
+        let mut value: AudioUnitParameterValue = 0.0;
+        let status = unsafe {
+            AudioUnitGetParameter(
                 self.unit,
-                param_id,
+                parameter.id,
                 kAudioUnitScope_Global as AudioUnitScope,
                 0,
                 &mut value,
-            ) == 0
-            {
-                value as f32
-            } else {
-                0.0
-            }
+            )
+        };
+        let range = parameter.max - parameter.min;
+        if status == 0 && range > 0.0 {
+            ((value - parameter.min) / range).clamp(0.0, 1.0)
+        } else {
+            0.0
         }
     }
 
     fn set_parameter(&mut self, index: usize, value: f32) {
-        let Some(&param_id) = self.parameter_ids.get(index) else {
+        let Some(parameter) = self.parameters.get(index) else {
             return;
         };
+        let range = parameter.max - parameter.min;
         unsafe {
             AudioUnitSetParameter(
                 self.unit,
-                param_id,
+                parameter.id,
                 kAudioUnitScope_Global as AudioUnitScope,
                 0,
-                value as AudioUnitParameterValue,
+                parameter.min + value.clamp(0.0, 1.0) * range,
                 0,
             );
         }
@@ -459,43 +505,31 @@ impl HostedPlugin for AuHosted {
         // Try 32-bit float first (matches this library's native sample
         // type with no conversion, and is what most third-party AUs
         // actually implement); fall back to 64-bit float.
-        let width = if try_set_format(
-            self.unit,
-            kAudioUnitScope_Input as AudioUnitScope,
-            0,
-            sample_rate,
-            self.num_inputs,
-            SampleWidth::F32,
-        ) && try_set_format(
-            self.unit,
-            kAudioUnitScope_Output as AudioUnitScope,
-            0,
-            sample_rate,
-            self.num_outputs,
-            SampleWidth::F32,
-        ) {
-            SampleWidth::F32
-        } else if try_set_format(
-            self.unit,
-            kAudioUnitScope_Input as AudioUnitScope,
-            0,
-            sample_rate,
-            self.num_inputs,
-            SampleWidth::F64,
-        ) && try_set_format(
-            self.unit,
-            kAudioUnitScope_Output as AudioUnitScope,
-            0,
-            sample_rate,
-            self.num_outputs,
-            SampleWidth::F64,
-        ) {
-            SampleWidth::F64
-        } else {
-            return Err(HostError::InitializationFailed(
-                "plugin accepts neither 32-bit nor 64-bit non-interleaved float".into(),
-            ));
+        let accepts = |width| {
+            [
+                (kAudioUnitScope_Input, self.num_inputs),
+                (kAudioUnitScope_Output, self.num_outputs),
+            ]
+            .into_iter()
+            .all(|(scope, channels)| {
+                try_set_format(
+                    self.unit,
+                    scope as AudioUnitScope,
+                    0,
+                    sample_rate,
+                    channels,
+                    width,
+                )
+            })
         };
+        let width = [SampleWidth::F32, SampleWidth::F64]
+            .into_iter()
+            .find(|&width| accepts(width))
+            .ok_or_else(|| {
+                HostError::InitializationFailed(
+                    "plugin accepts neither 32-bit nor 64-bit non-interleaved float".into(),
+                )
+            })?;
 
         unsafe {
             let max_frames = block_size as UInt32;
@@ -531,54 +565,23 @@ impl HostedPlugin for AuHosted {
 
             check(AudioUnitInitialize(self.unit), "AudioUnitInitialize")?;
 
-            // Parameter list is only guaranteed populated once initialized.
-            let mut size: UInt32 = 0;
-            if AudioUnitGetPropertyInfo(
-                self.unit,
-                kAudioUnitProperty_ParameterList as AudioUnitPropertyID,
-                kAudioUnitScope_Global as AudioUnitScope,
-                0,
-                &mut size,
-                std::ptr::null_mut(),
-            ) == 0
-                && size > 0
-            {
-                let count = size as usize / std::mem::size_of::<AudioUnitParameterID>();
-                let mut ids = vec![0 as AudioUnitParameterID; count];
-                if AudioUnitGetProperty(
-                    self.unit,
-                    kAudioUnitProperty_ParameterList as AudioUnitPropertyID,
-                    kAudioUnitScope_Global as AudioUnitScope,
-                    0,
-                    ids.as_mut_ptr() as *mut c_void,
-                    &mut size,
-                ) == 0
-                {
-                    self.parameter_ids = ids;
-                }
-            }
+            (*self.input_ctx_ptr).bytes_per_sample = sample_bytes(width);
         }
 
-        self.width = width;
-        self.block_size = block_size;
-        self.output_storage = alloc_buffer_list_storage(self.num_outputs.max(1));
-        if width == SampleWidth::F64 {
-            self.input_scratch_f64 = (0..self.num_inputs)
-                .map(|_| vec![0.0f64; block_size])
-                .collect();
-            self.output_scratch_f64 = (0..self.num_outputs)
-                .map(|_| vec![0.0f64; block_size])
-                .collect();
-        } else {
-            self.input_scratch_f64 = Vec::new();
-            self.output_scratch_f64 = Vec::new();
-        }
+        // Parameter list is only guaranteed populated once initialized.
+        self.parameters = list_parameters(self.unit);
+        self.output_storage = alloc_buffer_list_storage(self.num_outputs);
+        self.bridge = Some(ChannelBridge::new(
+            width,
+            self.num_inputs,
+            self.num_outputs,
+            block_size,
+        ));
         self.prepared = true;
         Ok(())
     }
 
     fn set_active(&mut self, active: bool) -> HostResult<()> {
-        self.active = active;
         // Best-effort: not every AU implements bypass, so a failure here
         // isn't fatal - `process()` just keeps running the AU either way.
         let bypass: UInt32 = if active { 0 } else { 1 };
@@ -596,86 +599,93 @@ impl HostedPlugin for AuHosted {
     }
 
     fn process(&mut self, audio: &mut AudioIO<'_>) {
-        if !self.prepared {
+        let Some(bridge) = self.bridge.as_mut().filter(|_| self.prepared) else {
             return;
-        }
+        };
+        let bytes_per_sample = sample_bytes(bridge.width());
+        let input_ctx_ptr = self.input_ctx_ptr;
+        let output_storage = &mut self.output_storage;
+        let sample_time = &mut self.sample_time;
+        let unit = self.unit;
 
-        let frames = audio
-            .output
-            .first()
-            .map(|b| b.len())
-            .unwrap_or(0)
-            .min(self.block_size);
-        if frames == 0 {
-            return;
-        }
-
-        let bytes_per_sample = self.width.bytes();
-        let input_channels = audio.input.unwrap_or(&[]);
-
-        unsafe {
-            let ctx = &mut *self.input_ctx_ptr;
+        bridge.process(audio, |inputs, outputs, frames| unsafe {
+            let ctx = &mut *input_ctx_ptr;
             ctx.channel_ptrs.clear();
-            ctx.bytes_per_sample = bytes_per_sample;
-
-            match self.width {
-                SampleWidth::F32 => {
-                    for buf in input_channels.iter().take(self.num_inputs) {
-                        ctx.channel_ptrs.push(buf.as_ptr() as *const u8);
-                    }
-                }
-                SampleWidth::F64 => {
-                    for (ch, buf) in input_channels.iter().take(self.num_inputs).enumerate() {
-                        let scratch = &mut self.input_scratch_f64[ch];
-                        for i in 0..frames {
-                            scratch[i] = buf[i] as f64;
-                        }
-                        ctx.channel_ptrs.push(scratch.as_ptr() as *const u8);
-                    }
-                }
-            }
+            ctx.channel_ptrs.extend_from_slice(inputs);
             ctx.frames = frames;
-        }
 
-        unsafe {
-            let list_ptr = self.output_storage.as_mut_ptr() as *mut AudioBufferList;
-            let num_outputs = audio.output.iter().take(self.num_outputs).count();
-            (*list_ptr).mNumberBuffers = num_outputs as UInt32;
+            let list_ptr = output_storage.as_mut_ptr() as *mut AudioBufferList;
+            (*list_ptr).mNumberBuffers = outputs.len() as UInt32;
             let buffers = std::ptr::addr_of_mut!((*list_ptr).mBuffers) as *mut AudioBuffer;
-
-            for (i, buf) in audio.output.iter_mut().take(self.num_outputs).enumerate() {
-                let data_ptr = match self.width {
-                    SampleWidth::F32 => buf.as_mut_ptr() as *mut c_void,
-                    SampleWidth::F64 => self.output_scratch_f64[i].as_mut_ptr() as *mut c_void,
-                };
+            for (i, output) in outputs.iter().enumerate() {
                 buffers.add(i).write(AudioBuffer {
                     mNumberChannels: 1,
                     mDataByteSize: (frames * bytes_per_sample) as UInt32,
-                    mData: data_ptr,
+                    mData: *output,
                 });
             }
 
             let mut flags: AudioUnitRenderActionFlags = 0;
             let mut timestamp: AudioTimeStamp = std::mem::zeroed();
+            timestamp.mSampleTime = *sample_time;
             timestamp.mFlags = kAudioTimeStampSampleTimeValid;
+            *sample_time += frames as Float64;
 
-            AudioUnitRender(
-                self.unit,
-                &mut flags,
-                &timestamp,
-                0,
-                frames as UInt32,
-                list_ptr,
-            );
+            AudioUnitRender(unit, &mut flags, &timestamp, 0, frames as UInt32, list_ptr);
+        });
+    }
+}
 
-            if self.width == SampleWidth::F64 {
-                for (i, buf) in audio.output.iter_mut().take(self.num_outputs).enumerate() {
-                    let scratch = &self.output_scratch_f64[i];
-                    for f in 0..frames {
-                        buf[f] = scratch[f] as f32;
-                    }
-                }
-            }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A lowpass that comes with macOS.
+    fn lowpass() -> Box<dyn HostedPlugin> {
+        let descriptor = scan()
+            .into_iter()
+            .find(|d| {
+                d.au_component
+                    == Some((
+                        kAudioUnitType_Effect,
+                        kAudioUnitSubType_LowPassFilter,
+                        kAudioUnitManufacturer_Apple,
+                    ))
+            })
+            .expect("AULowpass is part of macOS");
+        let mut plugin = load(&descriptor).unwrap();
+        plugin.prepare(48_000, 256).unwrap();
+        plugin.set_active(true).unwrap();
+        plugin
+    }
+
+    /// Peak output for a constant input, over the last of `blocks` blocks.
+    fn settle(plugin: &mut dyn HostedPlugin, level: f32, blocks: usize) -> f32 {
+        let input = vec![level; 1_000];
+        let mut output = vec![vec![0.0; 1_000]; 2];
+        for _ in 0..blocks {
+            let mut channels: Vec<&mut [f32]> = output.iter_mut().map(|c| &mut c[..]).collect();
+            let inputs = [&input[..]; 2];
+            plugin.process(&mut AudioIO::new(Some(&inputs), &mut channels, None, None));
+        }
+        output[1][999]
+    }
+
+    #[test]
+    fn renders_every_block_anew() {
+        let mut plugin = lowpass();
+        assert!((settle(&mut *plugin, 0.5, 10) - 0.5).abs() < 0.01);
+        assert!((settle(&mut *plugin, -0.25, 10) + 0.25).abs() < 0.01);
+    }
+
+    #[test]
+    fn parameters_are_normalized() {
+        let mut plugin = lowpass();
+        assert!(plugin.num_parameters() >= 2);
+        assert!(plugin.parameter_name(0).to_lowercase().contains("cutoff"));
+        for value in [0.0, 0.25, 1.0] {
+            plugin.set_parameter(0, value);
+            assert!((plugin.get_parameter(0) - value).abs() < 1e-3);
         }
     }
 }

@@ -28,12 +28,16 @@
 //! let mut output_storage = vec![vec![0.0f32; 512]; 2];
 //! let input: Vec<&[f32]> = input_storage.iter().map(Vec::as_slice).collect();
 //! let mut output: Vec<&mut [f32]> = output_storage.iter_mut().map(Vec::as_mut_slice).collect();
-//! let mut audio = AudioIO::new(&input, &mut output, &[], &mut []);
+//! let mut audio = AudioIO::new(Some(&input), &mut output, None, None);
 //! plugin.process(&mut audio);
 //! # Ok::<(), mkaudiolibrary::host::HostError>(())
 //! ```
 
+#[cfg(any(feature = "vst3", all(feature = "au", target_os = "macos")))]
+mod bridge;
 mod mkap;
+#[cfg(feature = "vst3")]
+mod vst3_parameters;
 
 #[cfg(feature = "vst3")]
 pub mod vst3;
@@ -127,7 +131,8 @@ pub struct PluginDescriptor {
 /// [`HostedPlugin::process`] runs on whatever thread the caller drives it
 /// from (commonly the [`crate::realtime`] audio callback). Implementations
 /// avoid allocating inside `process`; `prepare` is the place for any
-/// block-size-dependent setup.
+/// block-size-dependent setup. Blocks longer than prepared for are processed
+/// in several steps, and inputs that `audio` lacks count as silent.
 pub trait HostedPlugin: Send {
     /// Display name of the plugin.
     fn name(&self) -> String;
@@ -150,7 +155,7 @@ pub trait HostedPlugin: Send {
     fn prepare(&mut self, sample_rate: usize, block_size: usize) -> HostResult<()>;
     /// Activate or deactivate audio processing.
     fn set_active(&mut self, active: bool) -> HostResult<()>;
-    /// Process one block of audio in place.
+    /// Process one block of audio.
     fn process(&mut self, audio: &mut AudioIO<'_>);
 }
 

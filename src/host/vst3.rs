@@ -10,9 +10,9 @@
 //!
 //! # Scope
 //! This is a functional, real host for the common case (one main audio
-//! input bus, one main audio output bus, host-driven blocks, coarse
-//! (non-sample-accurate) parameter get/set). It does **not** implement
-//! sample-accurate parameter automation (`IParameterChanges`), MIDI/note
+//! input bus, one main audio output bus, host-driven blocks, parameter
+//! get/set with block accuracy). It does **not** implement sample-accurate
+//! parameter automation, MIDI/note
 //! events, persisted plugin state, or multi-bus routing - those are real
 //! gaps against the full spec, not silently-wrong shortcuts: unsupported
 //! calls simply aren't made, and parameters just start at the plugin's
@@ -23,17 +23,27 @@ use std::path::{Path, PathBuf};
 
 use crate::processor::AudioIO;
 
+use super::bridge::{ChannelBridge, SampleWidth};
+use super::vst3_parameters::ParameterChanges;
 use super::{HostError, HostResult, HostedPlugin, PluginDescriptor, PluginFormat};
 
 // ==========================================
 // Low-level VST3 ABI types
 // ==========================================
 
-type TResult = i32;
-type TUid = [u8; 16];
+pub(super) type TResult = i32;
+pub(super) type TUid = [u8; 16];
 type TBool = u8;
+// `double` in the VST3 ABI, whatever sample type this library uses.
+type ParamValue = f64;
+type SampleRate = f64;
 
-const K_RESULT_OK: TResult = 0;
+pub(super) const K_RESULT_OK: TResult = 0;
+pub(super) const K_RESULT_FALSE: TResult = 1;
+#[cfg(target_os = "windows")]
+pub(super) const K_NO_INTERFACE: TResult = 0x80004002u32 as i32;
+#[cfg(not(target_os = "windows"))]
+pub(super) const K_NO_INTERFACE: TResult = -1;
 
 const K_AUDIO: i32 = 0; // MediaTypes::kAudio
 const K_INPUT: i32 = 0; // BusDirections::kInput
@@ -49,7 +59,7 @@ const K_SAMPLE_64: i32 = 1; // SymbolicSampleSizes::kSample64
 /// `queryInterface` call fail with "no such interface" - this has to match
 /// exactly, verified against `pluginterfaces/base/funknown.h`.
 #[cfg(target_os = "windows")]
-const fn inline_uid(l1: u32, l2: u32, l3: u32, l4: u32) -> TUid {
+pub(super) const fn inline_uid(l1: u32, l2: u32, l3: u32, l4: u32) -> TUid {
     [
         (l1 & 0xFF) as u8,
         ((l1 >> 8) & 0xFF) as u8,
@@ -71,7 +81,7 @@ const fn inline_uid(l1: u32, l2: u32, l3: u32, l4: u32) -> TUid {
 }
 
 #[cfg(not(target_os = "windows"))]
-const fn inline_uid(l1: u32, l2: u32, l3: u32, l4: u32) -> TUid {
+pub(super) const fn inline_uid(l1: u32, l2: u32, l3: u32, l4: u32) -> TUid {
     [
         ((l1 >> 24) & 0xFF) as u8,
         ((l1 >> 16) & 0xFF) as u8,
@@ -177,7 +187,7 @@ struct ProcessSetup {
     process_mode: i32,
     symbolic_sample_size: i32,
     max_samples_per_block: i32,
-    sample_rate: f32,
+    sample_rate: SampleRate,
 }
 
 #[repr(C)]
@@ -227,7 +237,7 @@ struct ParameterInfo {
     short_title: [u16; 128],
     units: [u16; 128],
     step_count: i32,
-    default_normalized_value: f32,
+    default_normalized_value: ParamValue,
     unit_id: i32,
     flags: i32,
 }
@@ -246,13 +256,15 @@ struct IEditControllerVtbl {
     get_parameter_count: unsafe extern "system" fn(*mut c_void) -> i32,
     get_parameter_info: unsafe extern "system" fn(*mut c_void, i32, *mut ParameterInfo) -> TResult,
     get_param_string_by_value:
-        unsafe extern "system" fn(*mut c_void, u32, f32, *mut u16) -> TResult,
+        unsafe extern "system" fn(*mut c_void, u32, ParamValue, *mut u16) -> TResult,
     get_param_value_by_string:
-        unsafe extern "system" fn(*mut c_void, u32, *mut u16, *mut f32) -> TResult,
-    normalized_param_to_plain: unsafe extern "system" fn(*mut c_void, u32, f32) -> f32,
-    plain_param_to_normalized: unsafe extern "system" fn(*mut c_void, u32, f32) -> f32,
-    get_param_normalized: unsafe extern "system" fn(*mut c_void, u32) -> f32,
-    set_param_normalized: unsafe extern "system" fn(*mut c_void, u32, f32) -> TResult,
+        unsafe extern "system" fn(*mut c_void, u32, *mut u16, *mut ParamValue) -> TResult,
+    normalized_param_to_plain:
+        unsafe extern "system" fn(*mut c_void, u32, ParamValue) -> ParamValue,
+    plain_param_to_normalized:
+        unsafe extern "system" fn(*mut c_void, u32, ParamValue) -> ParamValue,
+    get_param_normalized: unsafe extern "system" fn(*mut c_void, u32) -> ParamValue,
+    set_param_normalized: unsafe extern "system" fn(*mut c_void, u32, ParamValue) -> TResult,
     set_component_handler: unsafe extern "system" fn(*mut c_void, *mut c_void) -> TResult,
     create_view: unsafe extern "system" fn(*mut c_void, *const i8) -> *mut c_void,
 }
@@ -655,7 +667,6 @@ pub fn scan(directory: &Path) -> Vec<PluginDescriptor> {
 // ==========================================
 
 pub(super) struct Vst3Hosted {
-    _module: LoadedModule,
     component: ComPtr,
     processor: ComPtr,
     controller: Option<ComPtr>,
@@ -664,16 +675,33 @@ pub(super) struct Vst3Hosted {
     vendor: String,
     num_inputs: usize,
     num_outputs: usize,
-    sample_size: i32,
-    block_size: usize,
     active: bool,
-    initialized_processing: bool,
-    parameter_ids: Vec<u32>,
-    // Only populated (and used) when `sample_size == K_SAMPLE_64`: per-channel
-    // f32->f64 conversion scratch (this library's own buffers are f32; only
-    // a plugin that rejects 32-bit float needs this).
-    input_scratch_f64: Vec<Vec<f64>>,
-    output_scratch_f64: Vec<Vec<f64>>,
+    bridge: Option<ChannelBridge>,
+    parameters: Vec<ParameterRef>,
+    changes: ParameterChanges,
+    // Last, because fields are dropped in order: the plugin's code must stay
+    // loaded until every object above has been released.
+    _module: LoadedModule,
+}
+
+/// Identity of a parameter on the edit controller.
+struct ParameterRef {
+    index: i32,
+    id: u32,
+}
+
+/// List a controller's parameters.
+fn list_parameters(controller: &ComPtr) -> Vec<ParameterRef> {
+    unsafe {
+        let vt = *(controller.0 as *const *const IEditControllerVtbl);
+        (0..((*vt).get_parameter_count)(controller.0))
+            .filter_map(|index| {
+                let mut info: ParameterInfo = std::mem::zeroed();
+                let status = ((*vt).get_parameter_info)(controller.0, index, &mut info);
+                (status == K_RESULT_OK).then_some(ParameterRef { index, id: info.id })
+            })
+            .collect()
+    }
 }
 
 // Every COM interaction happens through whichever thread owns this value;
@@ -815,8 +843,9 @@ pub(super) fn load(descriptor: &PluginDescriptor) -> HostResult<Box<dyn HostedPl
         }
     };
 
+    let parameters = controller.as_ref().map(list_parameters).unwrap_or_default();
+
     Ok(Box::new(Vst3Hosted {
-        _module: module,
         component,
         processor,
         controller,
@@ -825,13 +854,11 @@ pub(super) fn load(descriptor: &PluginDescriptor) -> HostResult<Box<dyn HostedPl
         vendor,
         num_inputs,
         num_outputs,
-        sample_size: K_SAMPLE_32,
-        block_size: 512,
         active: false,
-        initialized_processing: false,
-        parameter_ids: Vec::new(),
-        input_scratch_f64: Vec::new(),
-        output_scratch_f64: Vec::new(),
+        bridge: None,
+        changes: ParameterChanges::new(parameters.len()),
+        parameters,
+        _module: module,
     }))
 }
 
@@ -849,20 +876,19 @@ impl HostedPlugin for Vst3Hosted {
         self.num_outputs
     }
     fn num_parameters(&self) -> usize {
-        self.parameter_ids.len()
+        self.parameters.len()
     }
 
     fn parameter_name(&self, index: usize) -> String {
-        let (Some(controller), Some(&id)) = (&self.controller, self.parameter_ids.get(index))
+        let (Some(controller), Some(parameter)) = (&self.controller, self.parameters.get(index))
         else {
             return String::new();
         };
         unsafe {
             let vt = *(controller.0 as *const *const IEditControllerVtbl);
-            let param_index = index as i32;
             let mut info: ParameterInfo = std::mem::zeroed();
-            if ((*vt).get_parameter_info)(controller.0, param_index, &mut info) == K_RESULT_OK
-                && info.id == id
+            if ((*vt).get_parameter_info)(controller.0, parameter.index, &mut info) == K_RESULT_OK
+                && info.id == parameter.id
             {
                 utf16_z_to_string(&info.title)
             } else {
@@ -872,52 +898,51 @@ impl HostedPlugin for Vst3Hosted {
     }
 
     fn get_parameter(&self, index: usize) -> f32 {
-        let (Some(controller), Some(&id)) = (&self.controller, self.parameter_ids.get(index))
+        let (Some(controller), Some(parameter)) = (&self.controller, self.parameters.get(index))
         else {
             return 0.0;
         };
         unsafe {
             let vt = *(controller.0 as *const *const IEditControllerVtbl);
-            ((*vt).get_param_normalized)(controller.0, id)
+            ((*vt).get_param_normalized)(controller.0, parameter.id) as f32
         }
     }
 
     fn set_parameter(&mut self, index: usize, value: f32) {
-        let (Some(controller), Some(&id)) = (&self.controller, self.parameter_ids.get(index))
+        let (Some(controller), Some(parameter)) = (&self.controller, self.parameters.get(index))
         else {
             return;
         };
+        let value = ParamValue::from(value.clamp(0.0, 1.0));
         unsafe {
             let vt = *(controller.0 as *const *const IEditControllerVtbl);
-            ((*vt).set_param_normalized)(controller.0, id, value.clamp(0.0, 1.0));
+            ((*vt).set_param_normalized)(controller.0, parameter.id, value);
         }
+        self.changes.set(parameter.id, value);
     }
 
     fn prepare(&mut self, sample_rate: usize, block_size: usize) -> HostResult<()> {
-        if self.initialized_processing {
-            unsafe {
-                let vt = *(self.processor.0 as *const *const IAudioProcessorVtbl);
-                ((*vt).set_processing)(self.processor.0, 0);
-            }
-        }
+        // A plugin may only be set up while it is inactive.
+        let was_active = self.active;
+        self.set_active(false)?;
 
         // Prefer 32-bit float (matches this library's native sample type
         // with no conversion, and every VST3 plugin is required to support
         // it per the spec); fall back to 64-bit float.
-        let sample_size = unsafe {
+        let width = unsafe {
             let vt = *(self.processor.0 as *const *const IAudioProcessorVtbl);
             if ((*vt).can_process_sample_size)(self.processor.0, K_SAMPLE_32) == K_RESULT_OK {
-                K_SAMPLE_32
+                SampleWidth::F32
             } else {
-                K_SAMPLE_64
+                SampleWidth::F64
             }
         };
 
         let mut setup = ProcessSetup {
             process_mode: 0,
-            symbolic_sample_size: sample_size,
+            symbolic_sample_size: symbolic_size(width),
             max_samples_per_block: block_size as i32,
-            sample_rate: sample_rate as f32,
+            sample_rate: sample_rate as SampleRate,
         };
         let status = unsafe {
             let vt = *(self.processor.0 as *const *const IAudioProcessorVtbl);
@@ -929,47 +954,29 @@ impl HostedPlugin for Vst3Hosted {
             ));
         }
 
-        // Parameter list is queried from the controller (may be the same
-        // object as `component`, or a separately-created one).
-        let mut parameter_ids = Vec::new();
+        // Plugins may change their parameters along with the setup.
         if let Some(controller) = &self.controller {
-            unsafe {
-                let vt = *(controller.0 as *const *const IEditControllerVtbl);
-                let count = ((*vt).get_parameter_count)(controller.0);
-                for i in 0..count {
-                    let mut info: ParameterInfo = std::mem::zeroed();
-                    if ((*vt).get_parameter_info)(controller.0, i, &mut info) == K_RESULT_OK {
-                        parameter_ids.push(info.id);
-                    }
-                }
-            }
+            self.parameters = list_parameters(controller);
         }
+        let mut changes = ParameterChanges::new(self.parameters.len());
+        std::mem::swap(&mut changes, &mut self.changes);
+        self.changes.append(changes);
 
-        self.sample_size = sample_size;
-        self.block_size = block_size;
-        self.parameter_ids = parameter_ids;
-        self.initialized_processing = true;
+        self.bridge = Some(ChannelBridge::new(
+            width,
+            self.num_inputs,
+            self.num_outputs,
+            block_size,
+        ));
 
-        if sample_size == K_SAMPLE_64 {
-            self.input_scratch_f64 = (0..self.num_inputs)
-                .map(|_| vec![0.0f64; block_size])
-                .collect();
-            self.output_scratch_f64 = (0..self.num_outputs)
-                .map(|_| vec![0.0f64; block_size])
-                .collect();
-        } else {
-            self.input_scratch_f64 = Vec::new();
-            self.output_scratch_f64 = Vec::new();
-        }
-
-        Ok(())
+        self.set_active(was_active)
     }
 
     fn set_active(&mut self, active: bool) -> HostResult<()> {
         if active == self.active {
             return Ok(());
         }
-        if !self.initialized_processing {
+        if self.bridge.is_none() {
             return Err(HostError::Unsupported(
                 "prepare() must be called before set_active(true)".into(),
             ));
@@ -996,96 +1003,77 @@ impl HostedPlugin for Vst3Hosted {
             return;
         }
 
-        let frames = audio
-            .output
-            .first()
-            .map(|b| b.len())
-            .unwrap_or(0)
-            .min(self.block_size);
-        if frames == 0 {
+        let Some(bridge) = &mut self.bridge else {
             return;
-        }
+        };
+        let sample_size = symbolic_size(bridge.width());
+        let changes = &mut self.changes;
+        let processor = self.processor.0;
 
-        let input_channels = audio.input.unwrap_or(&[]);
+        bridge.process(audio, |inputs, outputs, frames| {
+            let bus = |channels: &mut [*mut c_void]| AudioBusBuffers {
+                num_channels: channels.len() as i32,
+                silence_flags: 0,
+                channel_buffers: channels.as_mut_ptr(),
+            };
+            let mut input_bus = bus(inputs);
+            let mut output_bus = bus(outputs);
 
-        let mut input_ptrs: Vec<*mut c_void>;
-        let mut output_ptrs: Vec<*mut c_void>;
+            let mut data = ProcessData {
+                process_mode: 0,
+                symbolic_sample_size: sample_size,
+                num_samples: frames as i32,
+                num_inputs: i32::from(!inputs.is_empty()),
+                num_outputs: i32::from(!outputs.is_empty()),
+                inputs: if inputs.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    &mut input_bus
+                },
+                outputs: if outputs.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    &mut output_bus
+                },
+                input_parameter_changes: changes.as_interface(),
+                output_parameter_changes: std::ptr::null_mut(),
+                input_events: std::ptr::null_mut(),
+                output_events: std::ptr::null_mut(),
+                process_context: std::ptr::null_mut(),
+            };
 
-        if self.sample_size == K_SAMPLE_32 {
-            input_ptrs = input_channels
-                .iter()
-                .take(self.num_inputs)
-                .map(|b| b.as_ptr() as *mut c_void)
-                .collect();
-            output_ptrs = audio
-                .output
-                .iter_mut()
-                .take(self.num_outputs)
-                .map(|b| b.as_mut_ptr() as *mut c_void)
-                .collect();
-        } else {
-            for (ch, buf) in input_channels.iter().take(self.num_inputs).enumerate() {
-                for i in 0..frames {
-                    self.input_scratch_f64[ch][i] = buf[i] as f64;
-                }
+            unsafe {
+                let vt = *(processor as *const *const IAudioProcessorVtbl);
+                ((*vt).process)(processor, &mut data);
             }
-            input_ptrs = self
-                .input_scratch_f64
-                .iter_mut()
-                .map(|v| v.as_mut_ptr() as *mut c_void)
-                .collect();
-            output_ptrs = self
-                .output_scratch_f64
-                .iter_mut()
-                .map(|v| v.as_mut_ptr() as *mut c_void)
-                .collect();
-        }
+            changes.clear();
+        });
+    }
+}
 
-        let mut input_bus = AudioBusBuffers {
-            num_channels: input_ptrs.len() as i32,
-            silence_flags: 0,
-            channel_buffers: input_ptrs.as_mut_ptr(),
-        };
-        let mut output_bus = AudioBusBuffers {
-            num_channels: output_ptrs.len() as i32,
-            silence_flags: 0,
-            channel_buffers: output_ptrs.as_mut_ptr(),
-        };
+fn symbolic_size(width: SampleWidth) -> i32 {
+    match width {
+        SampleWidth::F32 => K_SAMPLE_32,
+        SampleWidth::F64 => K_SAMPLE_64,
+    }
+}
 
-        let mut data = ProcessData {
-            process_mode: 0,
-            symbolic_sample_size: self.sample_size,
-            num_samples: frames as i32,
-            num_inputs: if input_ptrs.is_empty() { 0 } else { 1 },
-            num_outputs: if output_ptrs.is_empty() { 0 } else { 1 },
-            inputs: if input_ptrs.is_empty() {
-                std::ptr::null_mut()
-            } else {
-                &mut input_bus
-            },
-            outputs: if output_ptrs.is_empty() {
-                std::ptr::null_mut()
-            } else {
-                &mut output_bus
-            },
-            input_parameter_changes: std::ptr::null_mut(),
-            output_parameter_changes: std::ptr::null_mut(),
-            input_events: std::ptr::null_mut(),
-            output_events: std::ptr::null_mut(),
-            process_context: std::ptr::null_mut(),
-        };
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::{offset_of, size_of};
 
-        unsafe {
-            let vt = *(self.processor.0 as *const *const IAudioProcessorVtbl);
-            ((*vt).process)(self.processor.0, &mut data);
-        }
-
-        if self.sample_size == K_SAMPLE_64 {
-            for (ch, buf) in audio.output.iter_mut().take(self.num_outputs).enumerate() {
-                for i in 0..frames {
-                    buf[i] = self.output_scratch_f64[ch][i] as f32;
-                }
-            }
-        }
+    /// Sizes and offsets of the 64-bit C++ structs in the VST3 SDK.
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn structs_match_the_abi() {
+        assert_eq!(offset_of!(ProcessSetup, sample_rate), 16);
+        assert_eq!(size_of::<ProcessSetup>(), 24);
+        assert_eq!(offset_of!(ParameterInfo, default_normalized_value), 776);
+        assert_eq!(size_of::<ParameterInfo>(), 792);
+        assert_eq!(size_of::<AudioBusBuffers>(), 24);
+        assert_eq!(size_of::<ProcessData>(), 80);
+        assert_eq!(size_of::<BusInfo>(), 276);
+        assert_eq!(size_of::<PClassInfo>(), 116);
     }
 }

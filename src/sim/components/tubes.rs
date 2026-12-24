@@ -67,11 +67,7 @@ impl TriodeStage {
         let initial_vp = params.supply_voltage * 0.6; // reasonable starting point
         Self {
             params,
-            solver: NewtonSolver {
-                max_iterations: 4,
-                tolerance: 1e-4,
-                voltage_clamp: 500.0,
-            },
+            solver: NewtonSolver::default(),
             prev_vp: initial_vp,
             input_gain: Parameter::new(1.0),
             output_gain: Parameter::new(1.0),
@@ -79,23 +75,29 @@ impl TriodeStage {
         }
     }
 
-    /// Compute plate current using Koren triode equation.
-    /// `Ip = k * (log1pexp(E))^2` where `E = (Vg + Vp/mu) / Vk`
-    #[inline]
-    fn plate_current(&self, vg: f32, vp: f32) -> f32 {
-        let e = (vg + vp / self.params.mu) / self.params.vk;
-        let l = simd_log1pexp(ScalarFloat(e)).0;
-        self.params.k * l * l
+    /// Set the input gain, which maps a full-scale input to a grid swing in volts
+    /// (smoothed).
+    pub fn set_input_gain(&mut self, gain: f32) {
+        self.input_gain.set(gain);
     }
 
-    /// Compute derivative of plate current w.r.t. plate voltage.
-    /// `dIp/dVp = (2*k*L / (mu*Vk)) * sigmoid(E)`
+    /// Set the output gain (smoothed).
+    pub fn set_output_gain(&mut self, gain: f32) {
+        self.output_gain.set(gain);
+    }
+
+    /// Plate current by the Koren triode equation, and its derivative with
+    /// respect to the plate voltage.
+    ///
+    /// `Ip = k * L^2` and `dIp/dVp = (2*k*L / (mu*Vk)) * sigmoid(E)`, where
+    /// `L = log1pexp(E)` and `E = (Vg + Vp/mu) / Vk`
     #[inline]
-    fn plate_current_derivative(&self, vg: f32, vp: f32) -> f32 {
-        let e = (vg + vp / self.params.mu) / self.params.vk;
-        let l = simd_log1pexp(ScalarFloat(e)).0;
-        let sig = simd_sigmoid(ScalarFloat(e)).0;
-        (2.0 * self.params.k * l) / (self.params.mu * self.params.vk) * sig
+    fn plate_current(&self, vg: f32, vp: f32) -> (f32, f32) {
+        let TriodeParams { mu, k, vk, .. } = self.params;
+        let e = ScalarFloat((vg + vp / mu) / vk);
+        let l = simd_log1pexp(e).0;
+        let slope = 2.0 * k * l / (mu * vk) * simd_sigmoid(e).0;
+        (k * l * l, slope)
     }
 
     /// Solve for plate voltage given grid voltage.
@@ -107,8 +109,7 @@ impl TriodeStage {
         let initial_guess = self.prev_vp;
 
         let vp = self.solver.solve(initial_guess, |vp| {
-            let ip = self.plate_current(vg, vp);
-            let dip_dvp = self.plate_current_derivative(vg, vp);
+            let (ip, dip_dvp) = self.plate_current(vg, vp);
 
             // F(Vp) = B+ - Rp*Ip - Vp
             let f = b_plus - rp * ip - vp;
@@ -127,8 +128,8 @@ impl CircuitComponent for TriodeStage {
     fn prepare(&mut self, sample_rate: f32) {
         self.sample_rate = sample_rate;
         self.prev_vp = self.params.supply_voltage * 0.6;
-        self.input_gain.reset(1.0);
-        self.output_gain.reset(1.0);
+        self.input_gain.reset(self.input_gain.target);
+        self.output_gain.reset(self.output_gain.target);
     }
 
     fn process_block(&mut self, input: &[f32], output: &mut [f32]) {
@@ -190,8 +191,6 @@ pub const PARAMS_EL34: PentodeParams = PentodeParams {
 /// `Ip = k * (log1pexp(Vg/Vk))^2 * (1 + Vp/Va)`
 pub struct PentodeStage {
     params: PentodeParams,
-    solver: NewtonSolver,
-    prev_vp: f32,
     input_gain: Parameter,
     output_gain: Parameter,
     sample_rate: f32,
@@ -202,62 +201,40 @@ impl PentodeStage {
     pub fn new(params: PentodeParams) -> Self {
         Self {
             params,
-            solver: NewtonSolver {
-                max_iterations: 4,
-                tolerance: 1e-4,
-                voltage_clamp: 500.0,
-            },
-            prev_vp: 300.0,
             input_gain: Parameter::new(1.0),
             output_gain: Parameter::new(1.0),
             sample_rate: 44100.0,
         }
     }
 
-    /// Pentode plate current: `Ip = k * (log1pexp(Vg/Vk))^2 * (1 + Vp/Va)`
-    #[inline]
-    fn plate_current(&self, vg: f32, vp: f32) -> f32 {
-        let e = vg / self.params.vk;
-        let l = simd_log1pexp(ScalarFloat(e)).0;
-        self.params.k * l * l * (1.0 + vp / self.params.va)
+    /// Set the input gain, which maps a full-scale input to a grid swing in volts
+    /// (smoothed).
+    pub fn set_input_gain(&mut self, gain: f32) {
+        self.input_gain.set(gain);
     }
 
-    /// Derivative of pentode plate current w.r.t. Vp.
-    /// `dIp/dVp = k * (log1pexp(Vg/Vk))^2 / Va`
-    #[inline]
-    fn plate_current_derivative_vp(&self, vg: f32, _vp: f32) -> f32 {
-        let e = vg / self.params.vk;
-        let l = simd_log1pexp(ScalarFloat(e)).0;
-        self.params.k * l * l / self.params.va
+    /// Set the output gain (smoothed).
+    pub fn set_output_gain(&mut self, gain: f32) {
+        self.output_gain.set(gain);
     }
 
+    /// Solve for plate voltage given grid voltage.
+    ///
+    /// `Vp = B+ - Rp*Ip` with `Ip = k * (log1pexp(Vg/Vk))^2 * (1 + Vp/Va)` is
+    /// linear in `Vp`, so there is nothing to iterate.
     #[inline]
-    fn solve_plate_voltage(&mut self, vg: f32) -> f32 {
-        let b_plus = self.params.supply_voltage;
-        let rp = self.params.plate_resistance;
-        let initial_guess = self.prev_vp;
-
-        let vp = self.solver.solve(initial_guess, |vp| {
-            let ip = self.plate_current(vg, vp);
-            let dip_dvp = self.plate_current_derivative_vp(vg, vp);
-
-            let f = b_plus - rp * ip - vp;
-            let f_prime = -rp * dip_dvp - 1.0;
-
-            (f, f_prime)
-        });
-
-        self.prev_vp = vp;
-        vp
+    fn solve_plate_voltage(&self, vg: f32) -> f32 {
+        let l = simd_log1pexp(ScalarFloat(vg / self.params.vk)).0;
+        let drop = self.params.plate_resistance * self.params.k * l * l;
+        (self.params.supply_voltage - drop) / (1.0 + drop / self.params.va)
     }
 }
 
 impl CircuitComponent for PentodeStage {
     fn prepare(&mut self, sample_rate: f32) {
         self.sample_rate = sample_rate;
-        self.prev_vp = self.params.supply_voltage * 0.65;
-        self.input_gain.reset(1.0);
-        self.output_gain.reset(1.0);
+        self.input_gain.reset(self.input_gain.target);
+        self.output_gain.reset(self.output_gain.target);
     }
 
     fn process_block(&mut self, input: &[f32], output: &mut [f32]) {
@@ -286,6 +263,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn prepare_keeps_the_gains() {
+        let mut stage = TriodeStage::new(PARAMS_12AX7.clone());
+        stage.set_input_gain(0.5);
+        stage.set_output_gain(0.0);
+        stage.prepare(48_000.0);
+        assert_eq!(stage.input_gain.value, 0.5);
+        let mut output = [1.0];
+        stage.process_block(&[1.0], &mut output);
+        assert_eq!(output, [0.0]);
+    }
+
+    #[test]
     fn test_triode_transfer_curve() {
         let params = PARAMS_12AX7;
         let mut stage = TriodeStage::new(params.clone());
@@ -294,7 +283,7 @@ mod tests {
         // Test DC transfer curve: grid voltages from -5V to 0V
         for i in 0..50 {
             let vg = -5.0 + 5.0 * (i as f32) / 50.0;
-            let ip = stage.plate_current(vg, 150.0);
+            let ip = stage.plate_current(vg, 150.0).0;
 
             // Plate current should be non-negative
             assert!(ip >= 0.0, "Ip({vg}) = {ip} < 0");
@@ -303,11 +292,11 @@ mod tests {
         }
 
         // At strong negative bias, current should be near zero
-        let ip_cutoff = stage.plate_current(-5.0, 150.0);
+        let ip_cutoff = stage.plate_current(-5.0, 150.0).0;
         assert!(ip_cutoff < 1e-6, "Ip at cutoff = {ip_cutoff}");
 
         // At zero bias, should have some current
-        let ip_zero = stage.plate_current(0.0, 150.0);
+        let ip_zero = stage.plate_current(0.0, 150.0).0;
         assert!(ip_zero > 1e-7, "Ip at zero bias = {ip_zero}");
     }
 
@@ -324,8 +313,7 @@ mod tests {
             let rp = stage.params.plate_resistance;
 
             let (vp, iters) = stage.solver.solve_counted(b_plus * 0.6, |vp| {
-                let ip = stage.plate_current(vg, vp);
-                let dip = stage.plate_current_derivative(vg, vp);
+                let (ip, dip) = stage.plate_current(vg, vp);
                 (b_plus - rp * ip - vp, -rp * dip - 1.0)
             });
 
@@ -392,6 +380,19 @@ mod tests {
         for &s in &output {
             assert!(!s.is_nan(), "pentode output NaN");
             assert!(!s.is_infinite(), "pentode output Inf");
+        }
+    }
+
+    #[test]
+    fn pentode_voltage_solves_its_equation() {
+        let params = PARAMS_EL34.clone();
+        let stage = PentodeStage::new(params.clone());
+        for vg in [-60.0f32, -30.0, -5.0, 0.0, 10.0] {
+            let vp = stage.solve_plate_voltage(vg);
+            let l = (vg / params.vk).exp().ln_1p();
+            let ip = params.k * l * l * (1.0 + vp / params.va);
+            let expected = params.supply_voltage - params.plate_resistance * ip;
+            assert!((vp - expected).abs() < 1e-2, "{vg}: {vp} {expected}");
         }
     }
 }

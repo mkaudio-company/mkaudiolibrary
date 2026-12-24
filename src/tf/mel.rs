@@ -1,6 +1,6 @@
 //! Mel filterbank and mel spectrogram.
 
-use super::stft::{StftConfig, stft};
+use super::stft::{StftConfig, map_frames};
 
 /// Mel filterbank configuration.
 #[derive(Debug, Clone, Copy)]
@@ -73,7 +73,7 @@ pub fn mel_filterbank(config: &MelConfig, fft_size: usize) -> Vec<Vec<f32>> {
     filters
 }
 
-/// Mel-scaled power spectrogram: an [`stft`] followed by triangular
+/// Mel-scaled power spectrogram: an [STFT](super::stft::stft) followed by triangular
 /// mel-filter application (a SIMD-accelerated dot product per filter, via
 /// [`crate::simd::dot`]). Returns one row per frame, each `num_mels` wide.
 /// Callers typically log-compress the result (e.g. `10.0 * v.max(eps).log10()`)
@@ -83,20 +83,26 @@ pub fn mel_spectrogram(
     stft_config: &StftConfig,
     mel_config: &MelConfig,
 ) -> Vec<Vec<f32>> {
-    let frames = stft(signal, stft_config);
-    let filters = mel_filterbank(mel_config, stft_config.fft_size);
-    let num_bins = stft_config.fft_size / 2 + 1;
-
-    frames
-        .iter()
-        .map(|frame| {
-            let power: Vec<f32> = frame.iter().take(num_bins).map(|c| c.norm_sqr()).collect();
-            filters
-                .iter()
-                .map(|filter| crate::simd::dot(&power, filter))
-                .collect()
+    // Each filter covers only a few bins, so keep just its nonzero part.
+    let filters: Vec<(usize, Vec<f32>)> = mel_filterbank(mel_config, stft_config.fft_size)
+        .into_iter()
+        .map(|filter| {
+            let start = filter.iter().position(|&v| v != 0.0).unwrap_or(0);
+            let end = filter.iter().rposition(|&v| v != 0.0).map_or(0, |i| i + 1);
+            (start, filter[start..end.max(start)].to_vec())
         })
-        .collect()
+        .collect();
+    let mut power = vec![0.0; stft_config.fft_size / 2 + 1];
+
+    map_frames(signal, stft_config, |spectrum| {
+        for (slot, bin) in power.iter_mut().zip(spectrum) {
+            *slot = bin.norm_sqr();
+        }
+        filters
+            .iter()
+            .map(|(start, filter)| crate::simd::dot(&power[*start..], filter))
+            .collect()
+    })
 }
 
 #[cfg(test)]
@@ -137,6 +143,33 @@ mod tests {
         assert!(!result.is_empty());
         for row in &result {
             assert_eq!(row.len(), 40);
+        }
+    }
+
+    #[test]
+    fn mel_spectrogram_applies_the_whole_filterbank() {
+        let signal: Vec<f32> = (0..2048).map(|i| (i as f32 * 0.3).sin()).collect();
+        let stft_config = StftConfig::new(512, 256, WindowFunction::Hann);
+        let mel_config = MelConfig {
+            sample_rate: 16_000.0,
+            num_mels: 40,
+            min_freq: 0.0,
+            max_freq: 8_000.0,
+        };
+        let filters = mel_filterbank(&mel_config, 512);
+        let frames = super::super::stft::stft(&signal, &stft_config);
+        for (row, frame) in mel_spectrogram(&signal, &stft_config, &mel_config)
+            .iter()
+            .zip(&frames)
+        {
+            for (&actual, filter) in row.iter().zip(&filters) {
+                let expected: f32 = filter
+                    .iter()
+                    .zip(frame)
+                    .map(|(f, c)| f * c.norm_sqr())
+                    .sum();
+                assert!((actual - expected).abs() <= expected.abs() * 1e-4 + 1e-6);
+            }
         }
     }
 }

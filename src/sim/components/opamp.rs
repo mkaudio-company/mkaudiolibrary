@@ -106,7 +106,7 @@ impl CircuitComponent for OpAmpStage {
         // slew_rate is in V/s, so dV/sample = slew_rate / sample_rate
         self.max_dv_per_sample = self.params.slew_rate / sample_rate;
 
-        self.gain_param.reset(self.params.gain);
+        self.gain_param.reset(self.gain_param.target);
     }
 
     fn process_block(&mut self, input: &[f32], output: &mut [f32]) {

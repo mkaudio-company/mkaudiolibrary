@@ -3,16 +3,19 @@
 use std::f32::consts::PI;
 
 use super::complex::Complex64;
+use super::correlate_at;
+use super::fft::Fft;
 
-/// Direct time-domain CWT with a complex Morlet wavelet.
+/// Kernels longer than this are applied by FFT rather than directly.
+const MAX_DIRECT_KERNEL: usize = 512;
+
+/// CWT with a complex Morlet wavelet.
 ///
 /// For each scale, correlates the signal against a Gaussian-windowed
-/// complex exponential kernel (real and imaginary parts convolved
-/// separately via SIMD-accelerated dot products, see [`crate::simd::dot`]).
-/// `O(n * scales * kernel_width)` - kernel width grows with scale, so very
-/// large scales get proportionally more expensive; this trades some
-/// efficiency (an FFT-based convolution would be `O(n log n)` per scale)
-/// for a much simpler, easier-to-verify implementation.
+/// complex exponential kernel, treating samples beyond the signal's edges as
+/// zero. Short kernels (small scales) use SIMD-accelerated dot products, see
+/// [`crate::simd::dot`]; long ones use FFT convolution, so that the cost per
+/// scale stays `O(n log n)` however wide the wavelet gets.
 ///
 /// # Arguments
 /// * `signal` - input samples
@@ -24,48 +27,82 @@ use super::complex::Complex64;
 /// One row per scale, each the same length as `signal`.
 pub fn cwt(signal: &[f32], scales: &[f32], w0: f32, sample_rate: f32) -> Vec<Vec<Complex64>> {
     let n = signal.len();
+    if n == 0 {
+        return vec![Vec::new(); scales.len()];
+    }
+    let mut convolver: Option<FftCorrelator> = None;
 
     scales
         .iter()
         .map(|&scale| {
             let scale = scale.max(1e-9);
-            let half_width = ((4.0 * scale * sample_rate).ceil() as isize).max(1);
-            let kernel_len = (2 * half_width + 1) as usize;
+            // Reaching further than the signal is long would only add zeros.
+            let half_width = ((4.0 * scale * sample_rate).ceil() as usize).clamp(1, n);
+            let kernel_len = 2 * half_width + 1;
 
             let norm = PI.powf(-0.25) / scale.sqrt();
-            let mut kernel_re = Vec::with_capacity(kernel_len);
-            let mut kernel_im = Vec::with_capacity(kernel_len);
-            for k in -half_width..=half_width {
-                let t = k as f32 / sample_rate / scale;
-                let envelope = norm * (-t * t / 2.0).exp();
-                let c = Complex64::from_polar(envelope, w0 * t);
-                kernel_re.push(c.re);
-                kernel_im.push(c.im);
+            let kernel = (0..kernel_len).map(|index| {
+                let t = (index as f32 - half_width as f32) / sample_rate / scale;
+                Complex64::from_polar(norm * (-t * t / 2.0).exp(), w0 * t)
+            });
+
+            if kernel_len <= MAX_DIRECT_KERNEL {
+                let (re, im): (Vec<f32>, Vec<f32>) = kernel.map(|c| (c.re, c.im)).unzip();
+                return (0..n as isize)
+                    .map(|center| correlate_at(signal, &re, &im, center - half_width as isize))
+                    .collect();
             }
 
-            (0..n)
-                .map(|center| {
-                    let lo = (center as isize - half_width).max(0) as usize;
-                    let hi = ((center as isize + half_width + 1).max(0) as usize).min(n);
-                    if hi <= lo {
-                        return Complex64::new(0.0, 0.0);
-                    }
-
-                    // Offset into the kernel where it starts overlapping the signal
-                    // (nonzero only near the signal's edges, where the kernel would
-                    // otherwise run off the start).
-                    let k_start = (lo as isize - (center as isize - half_width)).max(0) as usize;
-                    let segment = &signal[lo..hi];
-                    let len = segment.len();
-
-                    Complex64::new(
-                        crate::simd::dot(segment, &kernel_re[k_start..k_start + len]),
-                        crate::simd::dot(segment, &kernel_im[k_start..k_start + len]),
-                    )
-                })
-                .collect()
+            let fft_len = (n + kernel_len - 1).next_power_of_two();
+            let convolver = match &mut convolver {
+                Some(convolver) if convolver.fft.len() == fft_len => convolver,
+                other => other.insert(FftCorrelator::new(signal, fft_len)),
+            };
+            convolver.correlate(kernel, half_width, n)
         })
         .collect()
+}
+
+/// Correlates one signal with many kernels, transforming the signal only once.
+struct FftCorrelator {
+    fft: Fft,
+    signal_spectrum: Vec<Complex64>,
+}
+
+impl FftCorrelator {
+    fn new(signal: &[f32], fft_len: usize) -> Self {
+        let mut fft = Fft::new(fft_len);
+        let mut signal_spectrum = vec![Complex64::default(); fft_len];
+        for (slot, &x) in signal_spectrum.iter_mut().zip(signal) {
+            *slot = Complex64::new(x, 0.0);
+        }
+        fft.forward(&mut signal_spectrum);
+        Self {
+            fft,
+            signal_spectrum,
+        }
+    }
+
+    /// Correlate with a kernel centered on each of the first `n` samples.
+    fn correlate(
+        &mut self,
+        kernel: impl ExactSizeIterator<Item = Complex64>,
+        half_width: usize,
+        n: usize,
+    ) -> Vec<Complex64> {
+        // Correlation is convolution with the time-reversed kernel.
+        let mut data = vec![Complex64::default(); self.fft.len()];
+        let last = kernel.len() - 1;
+        for (index, value) in kernel.enumerate() {
+            data[last - index] = value;
+        }
+        self.fft.forward(&mut data);
+        for (x, &s) in data.iter_mut().zip(&self.signal_spectrum) {
+            *x = *x * s;
+        }
+        self.fft.inverse(&mut data);
+        data[half_width..half_width + n].to_vec()
+    }
 }
 
 /// Convenience: geometrically-spaced scales covering `[min_freq, max_freq]`
@@ -129,5 +166,38 @@ mod tests {
             matching_energy,
             off_energy
         );
+    }
+
+    #[test]
+    fn long_kernels_match_the_definition() {
+        let signal: Vec<f32> = (0..700).map(|i| (i as f32 * 0.05).sin() + 0.2).collect();
+        let (w0, sample_rate) = (6.0, 1_000.0);
+        // Kernels of 401, 801 and 8001 samples, the last clipped to the signal.
+        for scale in [0.05, 0.1, 1.0] {
+            let result = &cwt(&signal, &[scale], w0, sample_rate)[0];
+            for center in [0, 1, 350, 698, 699] {
+                let (mut re, mut im) = (0.0f64, 0.0f64);
+                for (i, &x) in signal.iter().enumerate() {
+                    let t = (i as f64 - center as f64) / sample_rate as f64 / scale as f64;
+                    if t.abs() <= 4.0 {
+                        let envelope = std::f64::consts::PI.powf(-0.25) / (scale as f64).sqrt()
+                            * (-t * t / 2.0).exp();
+                        re += x as f64 * envelope * (w0 as f64 * t).cos();
+                        im += x as f64 * envelope * (w0 as f64 * t).sin();
+                    }
+                }
+                let actual = result[center];
+                assert!(
+                    (actual.re as f64 - re).abs() < 0.02,
+                    "{} vs {re}",
+                    actual.re
+                );
+                assert!(
+                    (actual.im as f64 - im).abs() < 0.02,
+                    "{} vs {im}",
+                    actual.im
+                );
+            }
+        }
     }
 }

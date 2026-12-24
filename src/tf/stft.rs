@@ -3,7 +3,7 @@
 use std::f32::consts::PI;
 
 use super::complex::Complex64;
-use super::fft::{fft, ifft};
+use super::fft::{Fft, RealFft};
 
 /// Analysis window shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +67,33 @@ impl StftConfig {
     }
 }
 
+/// Window and transform each frame of `signal`, passing the first
+/// `fft_size/2 + 1` bins to `f`.
+pub(super) fn map_frames<T>(
+    signal: &[f32],
+    config: &StftConfig,
+    mut f: impl FnMut(&[Complex64]) -> T,
+) -> Vec<T> {
+    if config.fft_size == 0 || config.hop_size == 0 {
+        return Vec::new();
+    }
+
+    let win = window(config.window, config.fft_size);
+    let mut fft = RealFft::new(config.fft_size);
+    let mut windowed = vec![0.0; config.fft_size];
+    let mut spectrum = vec![Complex64::default(); fft.num_bins()];
+
+    signal
+        .windows(config.fft_size)
+        .step_by(config.hop_size)
+        .map(|frame| {
+            crate::simd::mul_elementwise(&mut windowed, frame, &win);
+            fft.forward(&windowed, &mut spectrum);
+            f(&spectrum)
+        })
+        .collect()
+}
+
 /// Short-Time Fourier Transform: splits `signal` into overlapping,
 /// windowed frames and FFTs each one.
 ///
@@ -74,27 +101,12 @@ impl StftConfig {
 /// (the full spectrum, not just the non-negative-frequency half - useful
 /// since [`istft`] needs it for exact reconstruction).
 pub fn stft(signal: &[f32], config: &StftConfig) -> Vec<Vec<Complex64>> {
-    if config.fft_size == 0 || config.hop_size == 0 || signal.len() < config.fft_size {
-        return Vec::new();
-    }
-
-    let win = window(config.window, config.fft_size);
-    let num_frames = (signal.len() - config.fft_size) / config.hop_size + 1;
-    let mut scratch = vec![0.0f32; config.fft_size];
-
-    (0..num_frames)
-        .map(|frame| {
-            let start = frame * config.hop_size;
-            crate::simd::mul_elementwise(
-                &mut scratch,
-                &signal[start..start + config.fft_size],
-                &win,
-            );
-            let windowed: Vec<Complex64> =
-                scratch.iter().map(|&x| Complex64::new(x, 0.0)).collect();
-            fft(&windowed)
-        })
-        .collect()
+    map_frames(signal, config, |half| {
+        let mut full = Vec::with_capacity(config.fft_size);
+        full.extend_from_slice(half);
+        full.extend((half.len()..config.fft_size).map(|k| half[config.fft_size - k].conj()));
+        full
+    })
 }
 
 /// Inverse STFT via overlap-add. Approximately reconstructs the original
@@ -102,6 +114,9 @@ pub fn stft(signal: &[f32], config: &StftConfig) -> Vec<Vec<Complex64>> {
 /// satisfies the constant-overlap-add condition (e.g. Hann window at 50%
 /// hop); for other combinations (or after modifying magnitudes/phases) the
 /// result is the best overlap-add reconstruction, not an exact inverse.
+///
+/// # Panics
+/// Panics if a frame doesn't have `fft_size` bins.
 pub fn istft(frames: &[Vec<Complex64>], config: &StftConfig) -> Vec<f32> {
     if frames.is_empty() || config.fft_size == 0 {
         return Vec::new();
@@ -111,9 +126,12 @@ pub fn istft(frames: &[Vec<Complex64>], config: &StftConfig) -> Vec<f32> {
     let output_len = (frames.len() - 1) * config.hop_size + config.fft_size;
     let mut output = vec![0.0; output_len];
     let mut window_sum = vec![0.0; output_len];
+    let mut fft = Fft::new(config.fft_size);
+    let mut time_domain = vec![Complex64::default(); config.fft_size];
 
     for (frame_index, frame) in frames.iter().enumerate() {
-        let time_domain = ifft(frame);
+        time_domain.copy_from_slice(frame);
+        fft.inverse(&mut time_domain);
         let start = frame_index * config.hop_size;
         for i in 0..config.fft_size {
             output[start + i] += time_domain[i].re * win[i];

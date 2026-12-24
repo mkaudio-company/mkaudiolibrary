@@ -6,7 +6,7 @@
 
 use crate::sim::components::CircuitComponent;
 use crate::sim::wdf::adaptors::SeriesAdaptor;
-use crate::sim::wdf::components::{WdfCapacitor, WdfComponent, WdfInductor, WdfResistor};
+use crate::sim::wdf::components::{WdfCapacitor, WdfInductor, WdfResistor};
 
 // ---------------------------------------------------------------------------
 // RC Low-Pass Filter
@@ -71,19 +71,7 @@ impl CircuitComponent for RcLowPass {
     fn process_block(&mut self, input: &[f32], output: &mut [f32]) {
         let len = input.len().min(output.len());
         for i in 0..len {
-            // Bottom-up
-            let b_tree = self.adaptor.reflected_cached();
-
-            // Ideal voltage source: a = Vs - b
-            let a_root = input[i] - b_tree;
-
-            // Output = voltage across capacitor (right child).
-            let diff = a_root - (self.adaptor.b_left + self.adaptor.b_right);
-            let a_c = self.adaptor.b_right + (1.0 - self.adaptor.gamma) * diff;
-            output[i] = a_c + self.adaptor.b_right; // V = a + b
-
-            // Top-down
-            self.adaptor.incident(a_root);
+            output[i] = self.adaptor.drive(input[i]);
         }
     }
 
@@ -148,15 +136,7 @@ impl CircuitComponent for RcHighPass {
     fn process_block(&mut self, input: &[f32], output: &mut [f32]) {
         let len = input.len().min(output.len());
         for i in 0..len {
-            let b_tree = self.adaptor.reflected_cached();
-            let a_root = input[i] - b_tree;
-
-            // Output = voltage across resistor (right child).
-            let diff = a_root - (self.adaptor.b_left + self.adaptor.b_right);
-            let a_r = self.adaptor.b_right + (1.0 - self.adaptor.gamma) * diff;
-            output[i] = a_r + self.adaptor.b_right;
-
-            self.adaptor.incident(a_root);
+            output[i] = self.adaptor.drive(input[i]);
         }
     }
 
@@ -240,15 +220,7 @@ impl CircuitComponent for RlcBandPass {
     fn process_block(&mut self, input: &[f32], output: &mut [f32]) {
         let len = input.len().min(output.len());
         for i in 0..len {
-            let b_tree = self.adaptor.reflected_cached();
-            let a_root = input[i] - b_tree;
-
-            // Output = voltage across R (right child of outer adaptor).
-            let diff = a_root - (self.adaptor.b_left + self.adaptor.b_right);
-            let a_r = self.adaptor.b_right + (1.0 - self.adaptor.gamma) * diff;
-            output[i] = a_r + self.adaptor.b_right;
-
-            self.adaptor.incident(a_root);
+            output[i] = self.adaptor.drive(input[i]);
         }
     }
 
@@ -326,15 +298,7 @@ impl CircuitComponent for RlcLowPass {
     fn process_block(&mut self, input: &[f32], output: &mut [f32]) {
         let len = input.len().min(output.len());
         for i in 0..len {
-            let b_tree = self.adaptor.reflected_cached();
-            let a_root = input[i] - b_tree;
-
-            // Output = voltage across C (right child of outer adaptor).
-            let diff = a_root - (self.adaptor.b_left + self.adaptor.b_right);
-            let a_c = self.adaptor.b_right + (1.0 - self.adaptor.gamma) * diff;
-            output[i] = a_c + self.adaptor.b_right;
-
-            self.adaptor.incident(a_root);
+            output[i] = self.adaptor.drive(input[i]);
         }
     }
 

@@ -12,6 +12,7 @@
 use std::f32::consts::PI;
 
 use super::complex::Complex64;
+use super::correlate_at;
 use super::stft::{WindowFunction, window};
 
 /// Constant-Q transform configuration.
@@ -69,19 +70,8 @@ pub fn cqt(signal: &[f32], config: &CqtConfig) -> Vec<Vec<Complex64>> {
             kernels
                 .iter()
                 .map(|(re, im)| {
-                    let half = re.len() / 2;
-                    let lo = center.saturating_sub(half);
-                    let hi = (lo + re.len()).min(signal.len());
-                    if hi <= lo {
-                        return Complex64::new(0.0, 0.0);
-                    }
-
-                    let segment = &signal[lo..hi];
-                    let len = segment.len();
-                    Complex64::new(
-                        crate::simd::dot(segment, &re[..len]),
-                        crate::simd::dot(segment, &im[..len]),
-                    )
+                    let start = center as isize - (re.len() / 2) as isize;
+                    correlate_at(signal, re, im, start)
                 })
                 .collect()
         })
@@ -135,5 +125,26 @@ mod tests {
             matching_bin_energy,
             far_bin_energy
         );
+    }
+
+    #[test]
+    fn frames_at_the_start_treat_the_past_as_silence() {
+        let config = CqtConfig {
+            sample_rate: 8000.0,
+            min_freq: 220.0,
+            num_bins: 12,
+            bins_per_octave: 12,
+            hop_size: 64,
+        };
+        let signal: Vec<f32> = (0..4096).map(|i| (i as f32 * 0.17).cos()).collect();
+        // The same signal, 1024 samples of silence later.
+        let mut delayed = vec![0.0; 1024];
+        delayed.extend_from_slice(&signal);
+        let expected = cqt(&delayed, &config);
+        for (frame, row) in cqt(&signal, &config).iter().take(16).enumerate() {
+            for (a, b) in row.iter().zip(&expected[frame + 16]) {
+                assert!((a.re - b.re).abs() < 1e-5 && (a.im - b.im).abs() < 1e-5);
+            }
+        }
     }
 }

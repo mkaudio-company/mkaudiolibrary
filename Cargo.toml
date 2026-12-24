@@ -62,3 +62,15 @@ windows = { version = "0.62", features = [
 # via the `midi` feature) requires; alsa-sys uses a native `links` key, so
 # only one version can appear in the whole dependency graph at once.
 alsa = { version = "0.9", optional = true }
+
+[[example]]
+name = "au_host_test"
+required-features = ["au"]
+
+[[example]]
+name = "realtime_tone"
+required-features = ["realtime"]
+
+[[example]]
+name = "vst3_host_test"
+required-features = ["vst3"]

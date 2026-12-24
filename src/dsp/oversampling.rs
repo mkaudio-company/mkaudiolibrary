@@ -1,19 +1,31 @@
-//! Zero-stuff + FIR-lowpass oversampling for reducing aliasing around
-//! nonlinear processing (saturation, clipping, etc).
+//! Polyphase FIR oversampling for reducing aliasing around nonlinear
+//! processing (saturation, clipping, etc).
 //!
-//! This is the same zero-stuff/filter/decimate technique [`crate::sim`]
-//! uses internally for its own components, built here on [`super::fir`] so
-//! it shares the crate's SIMD-accelerated convolution hot loop.
+//! Equivalent to zero-stuffing, lowpass filtering, and decimating, but
+//! without computing the products with stuffed zeros or the filter outputs
+//! that decimation throws away. Built on [`super::fir`]'s filter design and
+//! [`crate::simd::dot`].
 
+use no_denormals::*;
+
+use super::history::History;
 use crate::dsp::fir::design_lowpass;
+
+/// Length of each interpolation filter, in samples at the original rate. Also
+/// the total latency, since both filters delay by half of this.
+const FILTER_SPAN: usize = 48;
 
 /// Upsample -> process -> downsample wrapper around any per-sample closure.
 ///
 /// Reduces aliasing from nonlinear processing (e.g. [`super::Saturation`])
 /// by running the nonlinearity at a higher internal sample rate, where
-/// harmonics generated above the original Nyquist frequency fold back into
-/// the (still supersonic) oversampled Nyquist band instead of the audible
-/// range, then filtering and decimating back down.
+/// harmonics generated above the original Nyquist frequency stay below the
+/// oversampled one instead of folding back into the audible range, then
+/// filtering and decimating back down.
+///
+/// Both filters are linear-phase and flat up to about 78% of the Nyquist
+/// frequency (17 kHz at 44.1 kHz). The output is late by
+/// [`latency`](Self::latency) samples.
 ///
 /// # Example
 ///
@@ -26,41 +38,45 @@ use crate::dsp::fir::design_lowpass;
 /// ```
 pub struct Oversampler {
     factor: usize,
-    upsample_taps: usize,
-    up_history: Vec<f32>,
-    up_pos: usize,
-    up_coeffs: Vec<f32>,
-    down_history: Vec<f32>,
-    down_pos: usize,
+    taps: usize,
+    up_history: History,
+    // One time-reversed subfilter of `FILTER_SPAN + 1` taps per phase.
+    up_phases: Vec<f32>,
+    down_history: History,
+    // Symmetric, so it needs no reversing.
     down_coeffs: Vec<f32>,
 }
 
 impl Oversampler {
     /// Create an oversampler for the given integer factor (e.g. 2, 4, 8)
     /// at the given (pre-oversampling) sample rate.
+    ///
+    /// # Panics
+    /// Panics if `factor` is zero.
     pub fn new(factor: usize, sample_rate: f32) -> Self {
         assert!(factor >= 1, "oversampling factor must be >= 1");
 
-        let taps = if factor <= 1 {
+        let taps = if factor == 1 {
             1
         } else {
-            33usize.min(8 * factor + 1) | 1
+            FILTER_SPAN * factor + 1
         };
-        let cutoff = sample_rate * 0.5 / factor as f32 * 0.9;
-        let coeffs = if factor <= 1 {
-            vec![1.0]
-        } else {
-            design_lowpass(taps, sample_rate * factor as f32, cutoff)
-        };
+        // Just below the original Nyquist frequency, leaving room for rolloff.
+        let cutoff = sample_rate * 0.5 * 0.9;
+        let coeffs = design_lowpass(taps, sample_rate * factor as f32, cutoff);
+
+        let up_phases = (0..factor)
+            .flat_map(|phase| (0..=FILTER_SPAN).rev().map(move |k| k * factor + phase))
+            // Interpolating spreads each input over `factor` outputs.
+            .map(|index| coeffs.get(index).map_or(0.0, |c| c * factor as f32))
+            .collect();
 
         Self {
             factor,
-            upsample_taps: coeffs.len(),
-            up_history: vec![0.0; coeffs.len()],
-            up_pos: 0,
-            up_coeffs: coeffs.clone(),
-            down_history: vec![0.0; coeffs.len()],
-            down_pos: 0,
+            taps,
+            up_history: History::new(FILTER_SPAN + 1),
+            up_phases,
+            down_history: History::new(taps),
             down_coeffs: coeffs,
         }
     }
@@ -70,79 +86,63 @@ impl Oversampler {
         self.factor
     }
 
-    /// Push one sample through the FIR history buffer and return the
-    /// filtered result (shared by the upsample and downsample stages,
-    /// which each keep independent state).
-    #[inline]
-    fn fir_step(history: &mut [f32], pos: &mut usize, coeffs: &[f32], x: f32) -> f32 {
-        let len = coeffs.len();
-        history[*pos] = x;
-
-        let mut sum = 0.0;
-        let mut idx = *pos;
-        for &c in coeffs {
-            sum += c * history[idx];
-            idx = if idx == 0 { len - 1 } else { idx - 1 };
-        }
-
-        *pos = (*pos + 1) % len;
-        sum
+    /// Delay of the output against the input, in samples at the original rate.
+    ///
+    /// Report this to the host (or delay the dry signal by it) when mixing
+    /// oversampled and unprocessed audio.
+    pub fn latency(&self) -> usize {
+        if self.factor == 1 { 0 } else { FILTER_SPAN }
     }
 
     /// Process a single input sample: upsample by `factor`, run `f` at the
     /// oversampled rate, downsample back to the original rate.
     #[inline]
     pub fn process<F: FnMut(f32) -> f32>(&mut self, input: f32, mut f: F) -> f32 {
-        if self.factor <= 1 {
+        if self.factor == 1 {
             return f(input);
         }
 
-        let factor = self.factor as f32;
-        let mut last_down = 0.0;
-        for i in 0..self.factor {
-            // Zero-stuff: only the first sub-sample of each group carries
-            // the input value (scaled by `factor` to preserve energy
-            // through the lowpass' passband attenuation).
-            let stuffed = if i == 0 { input * factor } else { 0.0 };
-            let up = Self::fir_step(
-                &mut self.up_history,
-                &mut self.up_pos,
-                &self.up_coeffs,
-                stuffed,
-            );
-            let processed = f(up);
-            last_down = Self::fir_step(
-                &mut self.down_history,
-                &mut self.down_pos,
-                &self.down_coeffs,
-                processed,
-            );
+        self.up_history.push(input);
+        let mut output = 0.0;
+        for (index, phase) in self
+            .up_phases
+            .as_chunks::<{ FILTER_SPAN + 1 }>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            let up = crate::simd::dot(self.up_history.window(), phase);
+            self.down_history.push(f(up));
+            // Only one in `factor` filter outputs survives decimation. Taking
+            // the first one makes the latency a whole number of samples.
+            if index == 0 {
+                output = crate::simd::dot(self.down_history.window(), &self.down_coeffs);
+            }
         }
-        last_down
+        output
     }
 
     /// Process a buffer through the given per-sample nonlinearity at the
     /// oversampled rate.
-    pub fn run<F: FnMut(f32) -> f32>(&mut self, input: &[f32], output: &mut [f32], f: F) {
-        let len = input.len().min(output.len());
-
-        let mut f = f;
-        for index in 0..len {
-            output[index] = self.process(input[index], &mut f);
+    pub fn run<F: FnMut(f32) -> f32>(&mut self, input: &[f32], output: &mut [f32], mut f: F) {
+        unsafe {
+            no_denormals(|| {
+                for (output, &input) in output.iter_mut().zip(input) {
+                    *output = self.process(input, &mut f);
+                }
+            });
         }
     }
 
     /// Reset internal filter state.
     pub fn reset(&mut self) {
-        self.up_history.fill(0.0);
-        self.up_pos = 0;
-        self.down_history.fill(0.0);
-        self.down_pos = 0;
+        self.up_history.reset();
+        self.down_history.reset();
     }
 
     /// Number of taps used by the upsample/downsample lowpass filters.
     pub fn taps(&self) -> usize {
-        self.upsample_taps
+        self.taps
     }
 }
 
@@ -177,8 +177,52 @@ mod tests {
             last = os.process(1.0, |v| v);
         }
         assert!(
-            (last - 1.0).abs() < 0.05,
+            (last - 1.0).abs() < 0.001,
             "DC should pass through oversampling near-unity, got {last}"
         );
+    }
+
+    #[test]
+    fn passthrough_only_delays_the_audible_band() {
+        for factor in [2, 3, 4, 8] {
+            for freq in [100.0, 1_000.0, 5_000.0, 10_000.0, 16_000.0] {
+                let mut os = Oversampler::new(factor, 44_100.0);
+                let input: Vec<f32> = (0..1_000)
+                    .map(|i| (std::f32::consts::TAU * freq * i as f32 / 44_100.0).sin())
+                    .collect();
+                let mut output = vec![0.0; input.len()];
+                os.run(&input, &mut output, |x| x);
+                for i in 200..input.len() {
+                    let expected = input[i - os.latency()];
+                    assert!(
+                        (output[i] - expected).abs() < 0.01,
+                        "x{factor}, {freq} Hz: {} vs {expected}",
+                        output[i]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn suppresses_aliases_of_a_nonlinearity() {
+        // Squaring 15 kHz makes 30 kHz, which aliases to 14.1 kHz.
+        let alias_level = |factor| {
+            let mut os = Oversampler::new(factor, 44_100.0);
+            let (mut re, mut im) = (0.0, 0.0);
+            for i in 0..44_300 {
+                let time = i as f64 / 44_100.0;
+                let x = (std::f64::consts::TAU * 15_000.0 * time).sin() as f32;
+                let y = os.process(x, |x| x * x) as f64;
+                if i >= 200 {
+                    let phase = std::f64::consts::TAU * 14_100.0 * time;
+                    re += y * phase.cos();
+                    im += y * phase.sin();
+                }
+            }
+            2.0 * f64::hypot(re, im) / 44_100.0
+        };
+        assert!(alias_level(1) > 0.4);
+        assert!(alias_level(2) < 0.001, "{}", alias_level(2));
     }
 }

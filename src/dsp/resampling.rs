@@ -30,7 +30,7 @@ pub fn resample(input: &[f32], in_rate: f32, out_rate: f32) -> Vec<f32> {
     }
 
     let n_in = input.len();
-    let n_out = ((n_in as f32) * out_rate / in_rate).round() as usize;
+    let n_out = resample_output_len(n_in, in_rate, out_rate);
     if n_out == 0 {
         return Vec::new();
     }
@@ -49,6 +49,15 @@ pub fn resample(input: &[f32], in_rate: f32, out_rate: f32) -> Vec<f32> {
         .zip(spectrum[..copy_len].iter())
     {
         *dst = src.scale(scale);
+    }
+
+    // The Nyquist bin of an even length stands for both +Nyquist and -Nyquist.
+    // Shrinking folds the two halves of the spectrum onto it; growing splits
+    // it into two separate bins.
+    let shorter = n_in.min(n_out);
+    if shorter.is_multiple_of(2) && n_in != n_out {
+        let nyquist = &mut out_spectrum[shorter / 2];
+        *nyquist = nyquist.scale(if n_out < n_in { 2.0 } else { 0.5 });
     }
 
     irfft(&out_spectrum, n_out)
@@ -71,7 +80,8 @@ pub fn resample_output_len(input_len: usize, in_rate: f32, out_rate: f32) -> usi
     if input_len == 0 || in_rate <= 0.0 || out_rate <= 0.0 {
         return 0;
     }
-    ((input_len as f32) * out_rate / in_rate).round() as usize
+    // `f32` can't count samples past 2^24 (about six minutes at 44.1 kHz).
+    (input_len as f64 * out_rate as f64 / in_rate as f64).round() as usize
 }
 
 #[cfg(test)]
@@ -92,6 +102,41 @@ mod tests {
         let output = resample(&input, 44100.0, 48000.0);
         let expected_len = resample_output_len(1000, 44100.0, 48000.0);
         assert_eq!(output.len(), expected_len);
+    }
+
+    #[test]
+    fn output_length_is_exact_for_long_inputs() {
+        assert_eq!(
+            resample_output_len(26_460_001, 44_100.0, 48_000.0),
+            28_800_001
+        );
+    }
+
+    #[test]
+    fn resampling_reproduces_a_tone_exactly() {
+        for (n_in, n_out) in [(800, 1600), (800, 600), (801, 1201), (1600, 801)] {
+            let tone = |len: usize| -> Vec<f32> {
+                (0..len)
+                    .map(|i| (2.0 * PI * 20.0 * i as f32 / len as f32 + 0.3).sin())
+                    .collect()
+            };
+            let output = resample(&tone(n_in), n_in as f32, n_out as f32);
+            assert_eq!(output.len(), n_out);
+            for (a, b) in output.iter().zip(tone(n_out)) {
+                assert!((a - b).abs() < 1e-4, "{n_in} to {n_out}: {a} vs {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn upsampling_the_nyquist_frequency_keeps_the_samples() {
+        let input: Vec<f32> = (0..16)
+            .map(|i| if i % 2 == 0 { 1.0 } else { -1.0 })
+            .collect();
+        let output = resample(&input, 1.0, 2.0);
+        for (i, x) in input.iter().enumerate() {
+            assert!((output[i * 2] - x).abs() < 1e-5);
+        }
     }
 
     #[test]

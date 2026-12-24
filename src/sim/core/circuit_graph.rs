@@ -1,5 +1,5 @@
 use super::buffer_pool::BufferPool;
-use super::node::NodeId;
+use super::node::{NodeId, SignalBuffer};
 use crate::sim::components::CircuitComponent;
 
 /// Edge in the circuit graph representing signal flow.
@@ -19,21 +19,26 @@ pub struct Node {
     pub component: Box<dyn CircuitComponent>,
 }
 
-/// Zero Delay Feedback cluster — a group of nodes in a feedback loop
-/// that must be solved together using Newton iteration.
+/// Feedback cluster — a group of nodes that all feed back into each other, and
+/// so must be processed together, one sample at a time.
+///
+/// Components have state and can't be run repeatedly for the same sample, so
+/// the loop is closed through a delay of one sample.
 #[derive(Clone, Debug)]
 pub struct ZdfCluster {
-    /// Node IDs participating in this feedback cluster.
+    /// Node IDs participating in this feedback cluster, in processing order.
     pub nodes: Vec<NodeId>,
-    /// Maximum Newton iterations per sample when solving this cluster.
+    /// Unused, since the cluster isn't solved iteratively. Kept for
+    /// compatibility.
     pub solver_max_iter: u32,
 }
 
 /// Compiled graph ready for block processing.
 pub struct CompiledGraph {
-    /// Topologically sorted execution order (excludes ZDF cluster internals).
+    /// Topologically sorted execution order. The nodes of a feedback cluster
+    /// are next to each other.
     pub execution_order: Vec<NodeId>,
-    /// ZDF feedback clusters requiring iterative solving.
+    /// Feedback clusters, processed sample by sample.
     pub zdf_clusters: Vec<ZdfCluster>,
     /// Buffer assignment: node `i` uses buffer `buffer_assignments[i]`.
     pub buffer_assignments: Vec<usize>,
@@ -41,24 +46,131 @@ pub struct CompiledGraph {
 
 /// Directed graph connecting circuit components.
 ///
+/// A node with several inputs receives their sum.
+///
 /// Builder pattern: `add_node()` → `connect()` → `compile()` → `process_block()`.
 pub struct CircuitGraph {
     nodes: Vec<Node>,
     edges: Vec<Edge>,
     compiled: Option<CompiledGraph>,
+    /// Predecessors of every node, and the steps to process them in.
+    predecessors: Vec<Vec<NodeId>>,
+    steps: Vec<Step>,
+    /// One output buffer per node.
     buffer_pool: BufferPool,
+    /// Mix of a node's inputs.
+    mix: SignalBuffer,
+    /// Every node's latest output sample, for closing feedback loops.
+    latest: Vec<f32>,
     block_size: usize,
     sample_rate: f32,
 }
 
+/// Part of a compiled graph: a range of `CompiledGraph::execution_order` that
+/// is either a single node or a feedback cluster.
+struct Step {
+    range: std::ops::Range<usize>,
+    feedback: bool,
+}
+
+/// Tarjan's algorithm: groups the nodes of a graph into strongly connected
+/// components, which are its feedback loops and its single nodes.
+struct ComponentSearch<'a> {
+    successors: &'a [Vec<NodeId>],
+    /// Order of discovery, per node.
+    order: Vec<Option<usize>>,
+    /// Order of completion, per node.
+    finished: Vec<usize>,
+    finished_count: usize,
+    on_stack: Vec<bool>,
+    stack: Vec<NodeId>,
+    count: usize,
+    /// Found in reverse topological order.
+    components: Vec<Vec<NodeId>>,
+}
+
+impl<'a> ComponentSearch<'a> {
+    /// Find the components, sorted topologically.
+    fn run(successors: &'a [Vec<NodeId>]) -> Vec<Vec<NodeId>> {
+        let n = successors.len();
+        let mut search = Self {
+            successors,
+            order: vec![None; n],
+            finished: vec![0; n],
+            finished_count: 0,
+            on_stack: vec![false; n],
+            stack: Vec::new(),
+            count: 0,
+            components: Vec::new(),
+        };
+        // Enter feedback loops where the signal does. Everything is visited
+        // backwards, so that nodes added first also come first in the result.
+        let mut has_source = vec![false; n];
+        for &node in successors.iter().flatten() {
+            has_source[node] = true;
+        }
+        let sources = (0..n).rev().filter(|&node| !has_source[node]);
+        for node in sources.chain(0..n) {
+            if search.order[node].is_none() {
+                search.visit(node);
+            }
+        }
+        search.components.reverse();
+        search.components
+    }
+
+    /// Visit a node, returning the lowest order reachable from it.
+    fn visit(&mut self, node: NodeId) -> usize {
+        let order = self.count;
+        let mut lowest = order;
+        self.count += 1;
+        self.order[node] = Some(order);
+        self.on_stack[node] = true;
+        self.stack.push(node);
+
+        for &next in self.successors[node].iter().rev() {
+            match self.order[next] {
+                None => lowest = lowest.min(self.visit(next)),
+                Some(other) if self.on_stack[next] => lowest = lowest.min(other),
+                Some(_) => {}
+            }
+        }
+        self.finished[node] = self.finished_count;
+        self.finished_count += 1;
+
+        if lowest == order {
+            // Everything found since `node` belongs to its component. Sorted
+            // by completion, each node comes after those that feed it, except
+            // for the connections that close the loop.
+            let start = self.stack.iter().rposition(|&n| n == node).unwrap_or(0);
+            let mut component = self.stack.split_off(start);
+            component.sort_by_key(|&member| std::cmp::Reverse(self.finished[member]));
+            for &member in &component {
+                self.on_stack[member] = false;
+            }
+            self.components.push(component);
+        }
+        lowest
+    }
+}
+
 impl CircuitGraph {
     /// Create an empty graph for the given block size and sample rate.
+    ///
+    /// # Panics
+    /// Panics if `block_size` is 0 or above
+    /// [`MAX_BLOCK_SIZE`](super::node::MAX_BLOCK_SIZE).
     pub fn new(block_size: usize, sample_rate: f32) -> Self {
+        assert!(block_size > 0, "block size must not be 0");
         Self {
             nodes: Vec::new(),
             edges: Vec::new(),
             compiled: None,
+            predecessors: Vec::new(),
+            steps: Vec::new(),
             buffer_pool: BufferPool::new(0, block_size),
+            mix: SignalBuffer::new(),
+            latest: Vec::new(),
             block_size,
             sample_rate,
         }
@@ -81,250 +193,126 @@ impl CircuitGraph {
         self.compiled = None;
     }
 
-    /// Compile the graph: topological sort, ZDF detection, buffer assignment.
+    /// Compile the graph: topological sort, feedback detection, buffer allocation.
     pub fn compile(&mut self) -> Result<(), GraphError> {
         let n = self.nodes.len();
-        if n == 0 {
-            self.compiled = Some(CompiledGraph {
-                execution_order: Vec::new(),
-                zdf_clusters: Vec::new(),
-                buffer_assignments: Vec::new(),
-            });
-            return Ok(());
-        }
-
-        // Build adjacency list and in-degree
-        let mut adj: Vec<Vec<NodeId>> = vec![Vec::new(); n];
-        let mut in_degree = vec![0u32; n];
-
+        let mut successors: Vec<Vec<NodeId>> = vec![Vec::new(); n];
+        self.predecessors = vec![Vec::new(); n];
         for edge in &self.edges {
-            adj[edge.source].push(edge.dest);
-            in_degree[edge.dest] += 1;
-        }
-
-        // Detect cycles using DFS
-        let cycles = self.detect_cycles(&adj);
-
-        // Topological sort (Kahn's algorithm), treating cycle nodes as ZDF clusters
-        let cycle_nodes: std::collections::HashSet<NodeId> =
-            cycles.iter().flat_map(|c| c.iter().copied()).collect();
-
-        let mut queue: Vec<NodeId> = Vec::new();
-        for (i, &deg) in in_degree.iter().enumerate() {
-            if deg == 0 && !cycle_nodes.contains(&i) {
-                queue.push(i);
-            }
+            successors[edge.source].push(edge.dest);
+            self.predecessors[edge.dest].push(edge.source);
         }
 
         let mut execution_order = Vec::with_capacity(n);
-        let mut visited = vec![false; n];
-
-        // Process queue
-        let mut head = 0;
-        while head < queue.len() {
-            let node = queue[head];
-            head += 1;
-            execution_order.push(node);
-            visited[node] = true;
-
-            for &next in &adj[node] {
-                if !cycle_nodes.contains(&next) {
-                    in_degree[next] -= 1;
-                    if in_degree[next] == 0 {
-                        queue.push(next);
-                    }
-                }
+        let mut zdf_clusters = Vec::new();
+        self.steps.clear();
+        for nodes in ComponentSearch::run(&successors) {
+            let feedback = nodes.len() > 1 || successors[nodes[0]].contains(&nodes[0]);
+            let start = execution_order.len();
+            execution_order.extend_from_slice(&nodes);
+            self.steps.push(Step {
+                range: start..execution_order.len(),
+                feedback,
+            });
+            if feedback {
+                zdf_clusters.push(ZdfCluster {
+                    nodes,
+                    solver_max_iter: 4,
+                });
             }
         }
 
-        // Add cycle nodes as ZDF clusters
-        let zdf_clusters: Vec<ZdfCluster> = cycles
-            .into_iter()
-            .map(|nodes| ZdfCluster {
-                nodes,
-                solver_max_iter: 4,
-            })
-            .collect();
-
-        // Insert ZDF cluster nodes into execution order at appropriate positions
-        for cluster in &zdf_clusters {
-            for &node_id in &cluster.nodes {
-                if !visited[node_id] {
-                    execution_order.push(node_id);
-                    visited[node_id] = true;
-                }
-            }
-        }
-
-        // Any remaining unvisited nodes (disconnected)
-        for (i, &v) in visited.iter().enumerate() {
-            if !v {
-                execution_order.push(i);
-            }
-        }
-
-        // Buffer assignments: each node gets its own buffer
-        let buffer_assignments: Vec<usize> = (0..n).collect();
-
-        // Allocate buffer pool
-        self.buffer_pool = BufferPool::new(n + 1, self.block_size); // +1 for temp
+        self.buffer_pool = BufferPool::new(n, self.block_size);
+        self.mix.resize(self.block_size);
+        self.latest = vec![0.0; n];
 
         self.compiled = Some(CompiledGraph {
             execution_order,
             zdf_clusters,
-            buffer_assignments,
+            buffer_assignments: (0..n).collect(),
         });
 
         Ok(())
     }
 
-    /// Detect cycles in the graph using DFS.
-    fn detect_cycles(&self, adj: &[Vec<NodeId>]) -> Vec<Vec<NodeId>> {
-        let n = adj.len();
-        let mut visited = vec![0u8; n]; // 0=unvisited, 1=in-stack, 2=done
-        let mut stack = Vec::new();
-        let mut cycles = Vec::new();
-
-        for start in 0..n {
-            if visited[start] == 0 {
-                self.dfs_cycle(start, adj, &mut visited, &mut stack, &mut cycles);
-            }
-        }
-
-        cycles
-    }
-
-    fn dfs_cycle(
-        &self,
-        node: NodeId,
-        adj: &[Vec<NodeId>],
-        visited: &mut [u8],
-        stack: &mut Vec<NodeId>,
-        cycles: &mut Vec<Vec<NodeId>>,
-    ) {
-        visited[node] = 1;
-        stack.push(node);
-
-        for &next in &adj[node] {
-            if visited[next] == 1 {
-                // Found a cycle — collect nodes from `next` to end of stack
-                if let Some(pos) = stack.iter().position(|&n| n == next) {
-                    cycles.push(stack[pos..].to_vec());
-                }
-            } else if visited[next] == 0 {
-                self.dfs_cycle(next, adj, visited, stack, cycles);
-            }
-        }
-
-        stack.pop();
-        visited[node] = 2;
-    }
-
-    /// Process a block of audio through the compiled graph.
+    /// Process a block of audio of any length through the compiled graph,
+    /// compiling it first if needed.
     ///
-    /// `input` is fed to the first node, `output` is read from the last node.
+    /// `input` is fed to the first node in execution order, `output` is read
+    /// from the last one.
     pub fn process_block(&mut self, input: &[f32], output: &mut [f32]) {
-        let compiled = match &self.compiled {
-            Some(c) => c,
-            None => {
-                // Auto-compile if not yet compiled
-                if self.compile().is_err() {
-                    output.iter_mut().for_each(|s| *s = 0.0);
-                    return;
-                }
-                self.compiled.as_ref().unwrap()
-            }
-        };
-
-        let len = input.len().min(output.len()).min(self.block_size);
-
-        if compiled.execution_order.is_empty() {
-            output[..len].copy_from_slice(&input[..len]);
+        if self.compiled.is_none() && self.compile().is_err() {
+            output.fill(0.0);
             return;
         }
 
-        // Copy input into first node's input buffer
-        let first_node = compiled.execution_order[0];
-        let first_buf = compiled.buffer_assignments[first_node];
-        self.buffer_pool.get_mut(first_buf).as_mut_slice()[..len].copy_from_slice(&input[..len]);
-
-        // Process nodes in execution order
-        let execution_order = compiled.execution_order.clone();
-        let buffer_assignments = compiled.buffer_assignments.clone();
-
-        for (order_idx, &node_id) in execution_order.iter().enumerate() {
-            let buf_idx = buffer_assignments[node_id];
-
-            // Determine input: from predecessor's buffer or the initial input buffer
-            let temp_buf_idx = self.buffer_pool.len() - 1; // temp buffer
-
-            // Find predecessor
-            let pred = self
-                .edges
-                .iter()
-                .find(|e| e.dest == node_id)
-                .map(|e| e.source);
-
-            if let Some(pred_id) = pred {
-                let pred_buf = buffer_assignments[pred_id];
-                // Copy predecessor output to temp
-                let src_data: Vec<f32> = self.buffer_pool.get(pred_buf).as_slice()[..len].to_vec();
-                self.buffer_pool.get_mut(temp_buf_idx).as_mut_slice()[..len]
-                    .copy_from_slice(&src_data);
-            } else if order_idx == 0 {
-                // First node: input already copied above
-                let src_data: Vec<f32> = self.buffer_pool.get(buf_idx).as_slice()[..len].to_vec();
-                self.buffer_pool.get_mut(temp_buf_idx).as_mut_slice()[..len]
-                    .copy_from_slice(&src_data);
-            } else {
-                // No predecessor, zero input
-                self.buffer_pool.get_mut(temp_buf_idx).as_mut_slice()[..len]
-                    .iter_mut()
-                    .for_each(|s| *s = 0.0);
-            }
-
-            // Process: read from temp, write to node's buffer
-            let input_data: Vec<f32> =
-                self.buffer_pool.get(temp_buf_idx).as_slice()[..len].to_vec();
-            let node = &mut self.nodes[node_id];
-            node.component.process_block(
-                &input_data,
-                &mut self.buffer_pool.get_mut(buf_idx).as_mut_slice()[..len],
-            );
+        let len = input.len().min(output.len());
+        if self.nodes.is_empty() {
+            output[..len].copy_from_slice(&input[..len]);
+            return;
         }
+        for (input, output) in input[..len]
+            .chunks(self.block_size)
+            .zip(output[..len].chunks_mut(self.block_size))
+        {
+            self.process_chunk(input, output);
+        }
+    }
 
-        // Process ZDF clusters (iterative solving)
-        let zdf_clusters = compiled.zdf_clusters.clone();
-        for cluster in &zdf_clusters {
-            for _ in 0..cluster.solver_max_iter {
-                for &node_id in &cluster.nodes {
-                    let buf_idx = buffer_assignments[node_id];
-                    let pred = self
-                        .edges
-                        .iter()
-                        .find(|e| e.dest == node_id)
-                        .map(|e| e.source);
+    /// Process at most `block_size` samples through a graph that is compiled
+    /// and not empty.
+    fn process_chunk(&mut self, input: &[f32], output: &mut [f32]) {
+        let Some(compiled) = &self.compiled else {
+            return;
+        };
+        let len = input.len();
+        let order = &compiled.execution_order;
 
-                    let input_data = if let Some(pred_id) = pred {
-                        let pred_buf = buffer_assignments[pred_id];
-                        self.buffer_pool.get(pred_buf).as_slice()[..len].to_vec()
-                    } else {
-                        vec![0.0; len]
-                    };
-
-                    let node = &mut self.nodes[node_id];
-                    node.component.process_block(
-                        &input_data,
-                        &mut self.buffer_pool.get_mut(buf_idx).as_mut_slice()[..len],
-                    );
+        for step in &self.steps {
+            if step.feedback {
+                for (i, &sample) in input.iter().enumerate() {
+                    for index in step.range.clone() {
+                        let node = order[index];
+                        let mut sum = if index == 0 { sample } else { 0.0 };
+                        for &source in &self.predecessors[node] {
+                            // Nodes in this loop haven't filled their buffers.
+                            sum += if order[step.range.clone()].contains(&source) {
+                                self.latest[source]
+                            } else {
+                                self.buffer_pool.get(source).as_slice()[i]
+                            };
+                        }
+                        let mut result = [0.0];
+                        self.nodes[node]
+                            .component
+                            .process_block(&[sum], &mut result);
+                        self.latest[node] = result[0];
+                        self.buffer_pool.get_mut(node).as_mut_slice()[i] = result[0];
+                    }
                 }
+            } else {
+                let node = order[step.range.start];
+                let mix = &mut self.mix.as_mut_slice()[..len];
+                if step.range.start == 0 {
+                    mix.copy_from_slice(input);
+                } else {
+                    mix.fill(0.0);
+                }
+                for &source in &self.predecessors[node] {
+                    let samples = self.buffer_pool.get(source).as_slice();
+                    for (sum, sample) in mix.iter_mut().zip(samples) {
+                        *sum += sample;
+                    }
+                }
+                self.nodes[node].component.process_block(
+                    mix,
+                    &mut self.buffer_pool.get_mut(node).as_mut_slice()[..len],
+                );
             }
         }
 
-        // Copy last node's output
-        let last_node = *execution_order.last().unwrap();
-        let last_buf = buffer_assignments[last_node];
-        output[..len].copy_from_slice(&self.buffer_pool.get(last_buf).as_slice()[..len]);
+        let last = order[order.len() - 1];
+        output.copy_from_slice(&self.buffer_pool.get(last).as_slice()[..len]);
     }
 
     /// Get the number of nodes in the graph.
@@ -446,6 +434,69 @@ mod tests {
             !compiled.zdf_clusters.is_empty(),
             "should detect ZDF cluster"
         );
+    }
+
+    /// Outputs the sum of its input and its own previous outputs.
+    struct Accumulator(f32);
+
+    impl CircuitComponent for Accumulator {
+        fn prepare(&mut self, _sample_rate: f32) {}
+        fn process_block(&mut self, input: &[f32], output: &mut [f32]) {
+            for (x, y) in input.iter().zip(output) {
+                self.0 += x;
+                *y = self.0;
+            }
+        }
+        fn update_parameters(&mut self) {}
+    }
+
+    #[test]
+    fn inputs_are_summed() {
+        let mut graph = CircuitGraph::new(16, 44100.0);
+        let [split, a, b, join] =
+            [1.0, 2.0, 3.0, 10.0].map(|gain| graph.add_node(Box::new(PassThrough { gain })));
+        for (source, dest) in [(split, a), (split, b), (a, join), (b, join)] {
+            graph.connect(source, dest);
+        }
+        let mut output = [0.0; 40]; // longer than a block
+        graph.process_block(&[1.0; 40], &mut output);
+        assert_eq!(output, [50.0; 40]);
+    }
+
+    #[test]
+    fn feedback_runs_each_sample_once_and_feeds_what_follows() {
+        // in -> a -> b -> after, with b fed back into a at half its level.
+        for block_size in [1, 5, 16] {
+            let mut graph = CircuitGraph::new(block_size, 44100.0);
+            let after = graph.add_node(Box::new(PassThrough { gain: 2.0 }));
+            let input = graph.add_node(Box::new(PassThrough { gain: 1.0 }));
+            let a = graph.add_node(Box::new(PassThrough { gain: 1.0 }));
+            let b = graph.add_node(Box::new(PassThrough { gain: 0.5 }));
+            for (source, dest) in [(input, a), (a, b), (b, a), (b, after)] {
+                graph.connect(source, dest);
+            }
+            let mut impulse = [0.0; 16];
+            impulse[0] = 1.0;
+            let mut output = [0.0; 16];
+            graph.process_block(&impulse, &mut output);
+            for (i, y) in output.iter().enumerate() {
+                assert_eq!(*y, 0.5f32.powi(i as i32), "sample {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn components_with_state_advance_once_per_sample_in_a_loop() {
+        let mut graph = CircuitGraph::new(8, 44100.0);
+        let sum = graph.add_node(Box::new(Accumulator(0.0)));
+        let mute = graph.add_node(Box::new(PassThrough { gain: 0.0 }));
+        let after = graph.add_node(Box::new(PassThrough { gain: 1.0 }));
+        for (source, dest) in [(sum, mute), (mute, sum), (sum, after)] {
+            graph.connect(source, dest);
+        }
+        let mut output = [0.0; 8];
+        graph.process_block(&[1.0; 8], &mut output);
+        assert_eq!(output, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
     }
 
     #[test]

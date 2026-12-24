@@ -26,7 +26,7 @@
 //! Once V is found: b = V - a.
 //! ```
 
-use crate::sim::core::solver::NewtonSolver;
+use crate::sim::core::shockley::{diode_pair_voltage, diode_voltage};
 
 /// Trait for nonlinear one-port WDF elements at the tree root.
 ///
@@ -62,10 +62,6 @@ pub struct DiodePort {
     pub n: f32,
     /// Thermal voltage (V). Default: 25.85 mV (room temperature).
     pub vt: f32,
-    /// Newton solver.
-    solver: NewtonSolver,
-    /// Previous voltage — warm-start for Newton iteration.
-    prev_v: f32,
 }
 
 impl DiodePort {
@@ -75,12 +71,6 @@ impl DiodePort {
             is,
             n,
             vt: 0.02585, // 25.85 mV at room temperature
-            solver: NewtonSolver {
-                max_iterations: 32,
-                tolerance: 1e-6,
-                voltage_clamp: 20.0,
-            },
-            prev_v: 0.0,
         }
     }
 
@@ -99,81 +89,15 @@ impl DiodePort {
         Self::new(1e-18, 2.0)
     }
 
-    /// Compute diode current for a given voltage.
-    #[inline]
-    fn diode_current(&self, v: f32) -> f32 {
-        let exponent = v / (self.n * self.vt);
-        // Clamp exponent to avoid overflow.
-        let exponent = exponent.min(80.0);
-        self.is * (exponent.exp() - 1.0)
-    }
-
-    /// Compute derivative of diode current w.r.t. voltage.
-    #[inline]
-    fn diode_current_derivative(&self, v: f32) -> f32 {
-        let nvt = self.n * self.vt;
-        let exponent = (v / nvt).min(80.0);
-        self.is * exponent.exp() / nvt
-    }
-
-    /// Reset the warm-start voltage.
-    pub fn reset(&mut self) {
-        self.prev_v = 0.0;
-    }
+    /// Does nothing: the port has no memory of earlier samples.
+    pub fn reset(&mut self) {}
 }
 
 impl NonlinearPort for DiodePort {
     #[inline]
     fn solve(&mut self, a: f32, port_resistance: f32) -> f32 {
-        // Using V = (a + b) convention:
-        //   V + 2R * f(V) = 2a
-        //
-        // Solve: g(V) = V + 2R * I_d(V) - 2a = 0
-        //        g'(V) = 1 + 2R * dI_d/dV
-        let r2 = 2.0 * port_resistance;
-        let nvt = self.n * self.vt;
-
-        // For the diode, the forward voltage is typically 0.2-0.8V.
-        // In reverse bias, V ≈ 2*a (all voltage drops across R).
-        // Use a smart initial guess to help Newton converge.
-        let init = if self.prev_v.abs() < 1e-6 {
-            // First call: estimate based on whether forward or reverse biased
-            if a > 0.0 {
-                // Forward: V somewhere around n*Vt * ln(a/(R*Is))
-                let rough = nvt * (a / (port_resistance * self.is).max(1.0)).ln();
-                rough.clamp(0.0, 1.5)
-            } else {
-                // Reverse: diode passes ~zero current, V ≈ 2*a (all voltage on R)
-                2.0 * a
-            }
-        } else {
-            self.prev_v
-        };
-
-        // Newton iteration with adaptive step limiting for the exponential diode
-        let mut v = init;
-        for _ in 0..self.solver.max_iterations {
-            let id = self.diode_current(v);
-            let did_dv = self.diode_current_derivative(v);
-
-            let g = v + r2 * id - 2.0 * a;
-            let g_prime = (1.0 + r2 * did_dv).max(1e-6);
-
-            if g.abs() < self.solver.tolerance {
-                break;
-            }
-
-            let dv = g / g_prime;
-            // Limit step to a few n*Vt to prevent exponential explosion
-            let max_step = 10.0 * nvt;
-            let dv = dv.clamp(-max_step, max_step);
-            v -= dv;
-            v = v.clamp(-20.0, 2.0); // forward diode < 2V, reverse can go further
-        }
-
-        self.prev_v = v;
-
-        // Reflected wave: b = V - a
+        // V + 2R * f(V) = 2a is a source of 2a behind a resistance of 2R.
+        let v = diode_voltage(2.0 * a, 2.0 * port_resistance, self.is, self.n * self.vt);
         v - a
     }
 }
@@ -195,26 +119,12 @@ pub struct DiodePairPort {
     pub n: f32,
     /// Thermal voltage (V).
     pub vt: f32,
-    /// Newton solver.
-    solver: NewtonSolver,
-    /// Previous voltage — warm-start.
-    prev_v: f32,
 }
 
 impl DiodePairPort {
     /// Create an anti-parallel diode pair with given parameters.
     pub fn new(is: f32, n: f32) -> Self {
-        Self {
-            is,
-            n,
-            vt: 0.02585,
-            solver: NewtonSolver {
-                max_iterations: 8,
-                tolerance: 1e-6,
-                voltage_clamp: 100.0,
-            },
-            prev_v: 0.0,
-        }
+        Self { is, n, vt: 0.02585 }
     }
 
     /// Create a silicon diode pair (1N4148-like).
@@ -222,48 +132,15 @@ impl DiodePairPort {
         Self::new(2.52e-9, 1.752)
     }
 
-    /// Compute anti-parallel diode pair current.
-    #[inline]
-    fn pair_current(&self, v: f32) -> f32 {
-        let x = v / (self.n * self.vt);
-        let x_clamped = x.clamp(-80.0, 80.0);
-        2.0 * self.is * x_clamped.sinh()
-    }
-
-    /// Derivative of anti-parallel diode pair current.
-    #[inline]
-    fn pair_current_derivative(&self, v: f32) -> f32 {
-        let nvt = self.n * self.vt;
-        let x = (v / nvt).clamp(-80.0, 80.0);
-        2.0 * self.is * x.cosh() / nvt
-    }
-
-    /// Reset the warm-start voltage.
-    pub fn reset(&mut self) {
-        self.prev_v = 0.0;
-    }
+    /// Does nothing: the port has no memory of earlier samples.
+    pub fn reset(&mut self) {}
 }
 
 impl NonlinearPort for DiodePairPort {
     #[inline]
     fn solve(&mut self, a: f32, port_resistance: f32) -> f32 {
-        // Using V = a + b convention:
-        //   g(V) = V + 2R * I(V) - 2a = 0
-        //   g'(V) = 1 + 2R * dI/dV
-        let r2 = 2.0 * port_resistance;
-
-        let v = self.solver.solve(self.prev_v, |v| {
-            let i = self.pair_current(v);
-            let di_dv = self.pair_current_derivative(v);
-
-            let g = v + r2 * i - 2.0 * a;
-            let g_prime = 1.0 + r2 * di_dv;
-
-            (g, g_prime)
-        });
-
-        self.prev_v = v;
-        // b = V - a
+        // V + 2R * f(V) = 2a is a source of 2a behind a resistance of 2R.
+        let v = diode_pair_voltage(2.0 * a, 2.0 * port_resistance, self.is, self.n * self.vt);
         v - a
     }
 }
@@ -351,11 +228,11 @@ mod tests {
             // Verify the solution: V = a + b, I = (a - b)/(2R)
             // The diode equation: I_d(V) should equal I_port.
             let v = a + b;
-            let i_diode = diode.diode_current(v);
+            let i_diode = diode.is * ((v / (diode.n * diode.vt)).exp() - 1.0);
             let i_port = (a - b) / (2.0 * r);
             let error = (i_diode - i_port).abs();
             assert!(
-                error < 1e-3,
+                error < 1e-5,
                 "Diode equation not satisfied: I_diode={i_diode}, I_port={i_port}, error={error}"
             );
         }
