@@ -33,21 +33,21 @@ For real-time audio streaming (real CoreAudio/WASAPI/ALSA backends), enable the 
 
 ```toml
 [dependencies]
-mkaudiolibrary = { version = "3.0.0", features = ["realtime"] }
+mkaudiolibrary = { version = "3.1.0", features = ["realtime"] }
 ```
 
 For SIMD-accelerated DSP/TF hot paths:
 
 ```toml
 [dependencies]
-mkaudiolibrary = { version = "3.0.0", features = ["simd"] }
+mkaudiolibrary = { version = "3.1.0", features = ["simd"] }
 ```
 
 For physically-modeled analog circuit simulation (tubes, diodes, transistors, WDF networks):
 
 ```toml
 [dependencies]
-mkaudiolibrary = { version = "3.0.0", features = ["sim"] }
+mkaudiolibrary = { version = "3.1.0", features = ["sim"] }
 # or with SIMD backends for sim's internal math: "sim-avx2" / "sim-avx512" / "sim-neon"
 ```
 
@@ -55,28 +55,28 @@ For hosting third-party VST3 plugins:
 
 ```toml
 [dependencies]
-mkaudiolibrary = { version = "3.0.0", features = ["vst3"] }
+mkaudiolibrary = { version = "3.1.0", features = ["vst3"] }
 ```
 
 For hosting Audio Units (macOS only):
 
 ```toml
 [dependencies]
-mkaudiolibrary = { version = "3.0.0", features = ["au"] }
+mkaudiolibrary = { version = "3.1.0", features = ["au"] }
 ```
 
 For MIDI support with mkmidilibrary integration:
 
 ```toml
 [dependencies]
-mkaudiolibrary = { version = "3.0.0", features = ["midi"] }
+mkaudiolibrary = { version = "3.1.0", features = ["midi"] }
 ```
 
 For plugin GUI support with [mkapk](https://github.com/mkaudio-company/mkapk) integration (`mkapk-core` + `mkapk-host`):
 
 ```toml
 [dependencies]
-mkaudiolibrary = { version = "3.0.0", features = ["gui"] }
+mkaudiolibrary = { version = "3.1.0", features = ["gui"] }
 ```
 
 ## Quick Start
@@ -738,6 +738,12 @@ let callback: AudioCallback = Box::new(move |output, input, frames, _, _| {
 Supported bit depths: 8, 16, 24, 32-bit integer and 32/64-bit float for reading; everything is held as `f32`.
 
 ## Changelog
+
+### 3.1.0
+
+- **`gui` feature**: uses `mkapk-core`/`mkapk-host` 0.3, which are MIT-licensed. Earlier versions of them are GPL-3.0
+- **`midi` feature**: uses `mkmidilibrary` 0.4
+- If you also depend on `mkapk-core`, `mkapk-host` or `mkmidilibrary` directly, move to the same versions, since their types are re-exported here
 
 ### 3.0.0
 
