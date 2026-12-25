@@ -1,4 +1,4 @@
-//! MKAU plugin format for modular audio processing chains.
+//! MKAP plugin format for modular audio processing chains.
 //!
 //! This module provides the `Processor` trait for implementing audio plugins
 //! and a loader function for dynamically loading `.mkap` plugin files.
@@ -147,7 +147,6 @@
 //! println!("Loaded: {}", plugin.name());
 //! ```
 
-extern crate libloading;
 use libloading::{Library, Symbol};
 
 #[cfg(feature = "midi")]
@@ -167,6 +166,7 @@ pub use mkapk_host::editor::{EditorHost, ParentWindowHandle, PluginEditor, SizeC
 /// let channels = ChannelLayout::Stereo.num_channels();
 /// let storage = vec![vec![0.0f32; 512]; channels];
 /// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ChannelLayout {
     /// 1 channel.
     Mono,
@@ -372,17 +372,18 @@ impl Default for MidiIO<'_> {
 #[macro_export]
 macro_rules! declare_plugin {
     ($plugin_type:ty, $constructor:path) => {
-        #[no_mangle]
-        pub extern "C" fn _create() -> *mut dyn Processor {
+        #[unsafe(no_mangle)]
+        #[allow(improper_ctypes_definitions)] // Loaded by Rust code only.
+        pub extern "C" fn _create() -> *mut dyn $crate::processor::Processor {
             let constructor: fn() -> $plugin_type = $constructor;
             let object = constructor();
-            let boxed: Box<dyn Processor> = Box::new(object);
-            Box::into_raw(boxed)
+            let boxed: ::std::boxed::Box<dyn $crate::processor::Processor> = Box::new(object);
+            ::std::boxed::Box::into_raw(boxed)
         }
     };
 }
 
-/// Audio processor trait for MKAU plugins.
+/// Audio processor trait for MKAP plugins.
 ///
 /// Implement this trait to create an audio plugin that can be loaded
 /// dynamically or used directly in a processing chain.
@@ -504,7 +505,10 @@ pub trait Processor {
     /// * `audio` - Audio I/O container with input/output/sidechain buffers
     /// * `midi` - MIDI I/O container with input/output message vectors
     #[cfg(feature = "midi")]
-    fn run_with_midi(&self, audio: &mut AudioIO<'_>, midi: &mut MidiIO<'_>);
+    fn run_with_midi(&self, audio: &mut AudioIO<'_>, midi: &mut MidiIO<'_>) {
+        let _ = midi;
+        self.run(audio);
+    }
 }
 
 /// Load a plugin from a `.mkap` dynamic library file.
@@ -516,15 +520,22 @@ pub trait Processor {
 /// # Returns
 /// A boxed `Processor` trait object on success, or a loading error.
 ///
+/// The library stays loaded until the program exits, since the plugin's code,
+/// and anything it handed out, lives in it.
+///
 /// # Safety
 /// This function loads and executes code from an external library.
-/// Only load plugins from trusted sources.
+/// Only load plugins from trusted sources, built with the same compiler and
+/// `mkaudiolibrary` version and features as the host.
 pub fn load(path: &str, name: &str) -> Result<Box<dyn Processor>, libloading::Error> {
     unsafe {
         let file = format!("{}/{}.mkap", path, name);
         let lib = Library::new(&file)?;
-        let constructor: Symbol<unsafe fn() -> *mut dyn Processor> = lib.get(b"_create\0")?;
+        #[allow(improper_ctypes_definitions)] // Defined by `declare_plugin!`.
+        type Constructor = unsafe extern "C" fn() -> *mut dyn Processor;
+        let constructor: Symbol<Constructor> = lib.get(b"_create\0")?;
         let mut plugin = Box::from_raw(constructor());
+        std::mem::forget(lib);
         plugin.init();
         Ok(plugin)
     }

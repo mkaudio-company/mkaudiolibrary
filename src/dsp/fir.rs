@@ -3,33 +3,24 @@
 use std::f32::consts::PI;
 
 use crate::dsp::Convolution;
-
-/// Blackman window value for tap `n` of `order` total taps.
-///
-/// Chosen over Hamming/Hann for its lower sidelobes (~-58dB vs ~-43dB for
-/// Hamming), at the cost of a slightly wider transition band -- a good
-/// default for audio EQ/crossover use where stopband leakage tends to be
-/// more audible than a marginally softer knee.
-#[inline]
-fn blackman(n: usize, order: usize) -> f32 {
-    if order <= 1 {
-        return 1.0;
-    }
-    let denom = (order - 1) as f32;
-    0.42 - 0.5 * (2.0 * PI * n as f32 / denom).cos() + 0.08 * (4.0 * PI * n as f32 / denom).cos()
-}
+use crate::tf::stft::{WindowFunction, window};
 
 /// Design a windowed-sinc lowpass kernel.
 ///
 /// `order` is the number of taps (should be odd for a symmetric, exactly
 /// linear-phase kernel). `cutoff` and `sample_rate` are in Hz. The kernel
 /// is normalized to unity DC gain.
+///
+/// Uses a Blackman window, chosen over Hamming/Hann for its lower sidelobes
+/// (~-58dB vs ~-43dB for Hamming), at the cost of a slightly wider transition
+/// band -- a good default for audio EQ/crossover use where stopband leakage
+/// tends to be more audible than a marginally softer knee.
 pub fn design_lowpass(order: usize, sample_rate: f32, cutoff: f32) -> Vec<f32> {
     assert!(order > 0, "FIR order must be positive");
     let fc = (cutoff / sample_rate).clamp(1e-6, 0.5);
     let half = (order - 1) as f32 / 2.0;
 
-    let mut coeffs = vec![0.0f32; order];
+    let mut coeffs = window(WindowFunction::Blackman, order);
     for (n, c) in coeffs.iter_mut().enumerate() {
         let x = n as f32 - half;
         let sinc = if x.abs() < 1e-6 {
@@ -37,7 +28,7 @@ pub fn design_lowpass(order: usize, sample_rate: f32, cutoff: f32) -> Vec<f32> {
         } else {
             (2.0 * PI * fc * x).sin() / (PI * x)
         };
-        *c = sinc * blackman(n, order);
+        *c *= sinc;
     }
 
     let sum: f32 = coeffs.iter().sum();
@@ -143,6 +134,11 @@ impl FirFilter {
     /// Number of taps in the filter kernel.
     pub fn order(&self) -> usize {
         self.conv.kernel_len()
+    }
+
+    /// Reset internal filter state (clears any stored history).
+    pub fn reset(&mut self) {
+        self.conv.reset();
     }
 
     /// Process a single sample.

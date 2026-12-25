@@ -6,17 +6,21 @@
 //!
 //! # Supported Formats
 //!
-//! - **WAV** - RIFF WAVE format with PCM encoding
+//! - **WAV** - RIFF WAVE format: PCM, IEEE float, A-law and mu-law (reading),
+//!   PCM and IEEE float (writing)
 //! - **BWF** - Broadcast Wave Format (WAV with bext metadata chunk)
-//! - **AIFF** - Audio Interchange File Format (uncompressed and compressed/AIFC)
+//! - **AIFF** - Audio Interchange File Format, including AIFC files holding
+//!   uncompressed data (`NONE`, `twos`, `sowt`, `fl32`, `fl64`)
 //!
 //! # Supported Bit Depths
 //!
 //! Both reading and writing support:
-//! - 8-bit (signed integer)
+//! - 8-bit (unsigned integer in WAV, signed integer in AIFF)
 //! - 16-bit (signed integer)
 //! - 24-bit (signed integer)
-//! - 32-bit (signed integer or IEEE float for WAV)
+//! - 32-bit (signed integer, or IEEE float for WAV - see [`AudioFile::set_float`])
+//!
+//! 64-bit IEEE float files can be read, but not written.
 //!
 //! # Sample Representation
 //!
@@ -26,11 +30,18 @@
 //! - Full scale negative: -1.0
 //! - Silence: 0.0
 //!
-//! When saving, samples are clamped to the -1.0 to 1.0 range before quantization.
+//! When saving, samples are clamped to the -1.0 to 1.0 range before quantization
+//! (IEEE float output is written as is).
+//!
+//! # Error Handling
+//!
+//! [`AudioFile::try_load`], [`AudioFile::try_load_bytes`] and [`AudioFile::try_save`]
+//! report failures as an [`AudioFileError`]. The older `load`/`save` methods wrap
+//! them and print the error to stderr instead.
 //!
 //! # Buffer Integration
 //!
-//! The `AudioFile` struct integrates with the thread-safe `Buffer<T>` type for
+//! The `AudioFile` struct integrates with the `Buffer<T>` type for
 //! DSP processing pipelines:
 //!
 //! ```ignore
@@ -49,7 +60,8 @@
 //! // ... apply processing ...
 //!
 //! // Copy processed data back
-//! audio.from_buffers(&buffers);
+//! let processed: Vec<&[f32]> = buffers.iter().map(|b| &**b).collect();
+//! audio.from_buffers(&processed);
 //!
 //! // Save result
 //! audio.save("output.wav", FileFormat::Wav);
@@ -150,77 +162,51 @@
 //! audio.save_bwf("output.wav");
 //! ```
 
-// Lookup table for AIFF extended precision sample rate encoding.
-// Maps common sample rates to their 80-bit IEEE 754 extended precision representation.
-const AIFF_SAMPLE_RATE_TABLE: [(usize, [u8; 10]); 19] = [
-    (8000, [64, 11, 250, 0, 0, 0, 0, 0, 0, 0]),
-    (11025, [64, 12, 172, 68, 0, 0, 0, 0, 0, 0]),
-    (16000, [64, 12, 250, 0, 0, 0, 0, 0, 0, 0]),
-    (22050, [64, 13, 172, 68, 0, 0, 0, 0, 0, 0]),
-    (32000, [64, 13, 250, 0, 0, 0, 0, 0, 0, 0]),
-    (37800, [64, 14, 147, 168, 0, 0, 0, 0, 0, 0]),
-    (44056, [64, 14, 172, 24, 0, 0, 0, 0, 0, 0]),
-    (44100, [64, 14, 172, 68, 0, 0, 0, 0, 0, 0]),
-    (47250, [64, 14, 184, 146, 0, 0, 0, 0, 0, 0]),
-    (48000, [64, 14, 187, 128, 0, 0, 0, 0, 0, 0]),
-    (50000, [64, 14, 195, 80, 0, 0, 0, 0, 0, 0]),
-    (50400, [64, 14, 196, 224, 0, 0, 0, 0, 0, 0]),
-    (88200, [64, 15, 172, 68, 0, 0, 0, 0, 0, 0]),
-    (96000, [64, 15, 187, 128, 0, 0, 0, 0, 0, 0]),
-    (176400, [64, 16, 172, 68, 0, 0, 0, 0, 0, 0]),
-    (192000, [64, 16, 187, 128, 0, 0, 0, 0, 0, 0]),
-    (352800, [64, 17, 172, 68, 0, 0, 0, 0, 0, 0]),
-    (2822400, [64, 20, 172, 68, 0, 0, 0, 0, 0, 0]),
-    (5644800, [64, 21, 172, 68, 0, 0, 0, 0, 0, 0]),
-];
+use std::fmt;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[allow(clippy::upper_case_acronyms)]
-enum WavAudioFormat {
-    PCM,
-    IEEEFloat,
-    ALaw,
-    MULaw,
-    Extensible,
+use crate::buffer::Buffer;
+
+/// Error returned when an audio file cannot be read or written.
+#[derive(Debug)]
+pub enum AudioFileError {
+    /// The underlying file could not be read or written.
+    Io(std::io::Error),
+    /// The data is not a WAV or AIFF file, or its structure is damaged.
+    Invalid(&'static str),
+    /// The file or the requested settings are valid, but not supported here.
+    Unsupported(&'static str),
 }
-impl WavAudioFormat {
-    fn from_num(num: usize) -> Option<Self> {
-        if num == 0x0001 {
-            return Some(Self::PCM);
-        } else if num == 0x0003 {
-            return Some(Self::IEEEFloat);
-        } else if num == 0x0006 {
-            return Some(Self::ALaw);
-        } else if num == 0x0007 {
-            return Some(Self::MULaw);
-        } else if num == 0xFFFE {
-            return Some(Self::Extensible);
-        }
-        None
-    }
-    fn to_num(self) -> usize {
+
+impl fmt::Display for AudioFileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            WavAudioFormat::PCM => 0x0001,
-            WavAudioFormat::IEEEFloat => 0x0003,
-            WavAudioFormat::ALaw => 0x0006,
-            WavAudioFormat::MULaw => 0x0007,
-            WavAudioFormat::Extensible => 0xFFFE,
+            Self::Io(error) => write!(f, "{error}"),
+            Self::Invalid(reason) => write!(f, "invalid audio file: {reason}"),
+            Self::Unsupported(reason) => write!(f, "unsupported audio file: {reason}"),
         }
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum AIFFAudioFormat {
-    Uncompressed,
-    Compressed,
-    Error,
+impl std::error::Error for AudioFileError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for AudioFileError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
 }
 
 /// Audio file format identifier.
 ///
 /// Used to specify the format when saving files and to identify the format
 /// of loaded files.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileFormat {
     /// No valid format detected (parsing failed or unknown format).
     None,
@@ -233,15 +219,11 @@ pub enum FileFormat {
 }
 impl FileFormat {
     fn determine(data: &[u8]) -> Self {
-        if let Ok(header) = String::from_utf8(data[0..4].to_vec()) {
-            if header == "RIFF" {
-                return Self::Wav;
-            } else if header == "Form" {
-                return Self::Aiff;
-            }
+        match (data.get(0..4), data.get(8..12)) {
+            (Some(b"RIFF"), Some(b"WAVE")) => Self::Wav,
+            (Some(b"FORM"), Some(b"AIFF" | b"AIFC")) => Self::Aiff,
+            _ => Self::None,
         }
-        eprintln!("ERROR: Failed to determine audio format.");
-        Self::None
     }
 }
 
@@ -346,12 +328,36 @@ impl BextChunk {
         self.origination_time = time.chars().take(8).collect();
     }
 
-    /// Set current date and time as origination timestamp.
+    /// Set the current date and time (UTC) as origination timestamp.
     pub fn set_current_datetime(&mut self) {
-        // Simple placeholder - in production, use chrono or time crate
-        self.origination_date = String::from("2025-01-01");
-        self.origination_time = String::from("00:00:00");
+        let seconds = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        let (year, month, day) = civil_from_days(seconds / 86_400);
+        let time = seconds % 86_400;
+        self.origination_date = format!("{year:04}-{month:02}-{day:02}");
+        self.origination_time =
+            format!("{:02}:{:02}:{:02}", time / 3600, time / 60 % 60, time % 60);
     }
+}
+
+/// Convert days since 1970-01-01 to a proleptic Gregorian (year, month, day).
+fn civil_from_days(days: u64) -> (u64, u64, u64) {
+    // Counted in 400-year eras from 0000-03-01, so leap days fall at year end.
+    let days = days + 719_468;
+    let era = days / 146_097;
+    let day_of_era = days % 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    (era * 400 + year_of_era + u64::from(month <= 2), month, day)
 }
 
 /// A marker (cue point) in an audio file.
@@ -459,8 +465,6 @@ impl TempoInfo {
     }
 }
 
-use crate::buffer::Buffer;
-
 /// Audio file container for loading, manipulating, and saving audio data.
 ///
 /// `AudioFile` provides a unified interface for working with WAV and AIFF audio files.
@@ -474,9 +478,9 @@ use crate::buffer::Buffer;
 ///
 /// # Thread Safety
 ///
-/// `AudioFile` itself is not thread-safe. For concurrent processing, convert channels
-/// to thread-safe `Buffer<f32>` using [`to_buffer`] or [`to_buffers`], process in
-/// parallel, then copy results back with [`from_buffer`] or [`from_buffers`].
+/// `AudioFile` has no internal locking. For concurrent processing, copy channels to
+/// independent `Buffer<f32>`s using [`to_buffer`] or [`to_buffers`], give each thread
+/// its own, then copy results back with [`from_buffer`] or [`from_buffers`].
 ///
 /// # iXML Metadata
 ///
@@ -487,6 +491,7 @@ use crate::buffer::Buffer;
 /// [`to_buffers`]: AudioFile::to_buffers
 /// [`from_buffer`]: AudioFile::from_buffer
 /// [`from_buffers`]: AudioFile::from_buffers
+#[derive(Clone)]
 pub struct AudioFile {
     audio_buffer: Vec<Vec<f32>>,
     /// iXML metadata chunk from the audio file.
@@ -495,6 +500,7 @@ pub struct AudioFile {
     file_format: FileFormat,
     sample_rate: usize,
     bit_depth: usize,
+    is_float: bool,
     // BWF (Broadcast Wave Format) fields
     bext_chunk: Option<BextChunk>,
     markers: Vec<Marker>,
@@ -516,6 +522,7 @@ impl AudioFile {
             file_format: FileFormat::None,
             sample_rate: 44100,
             bit_depth: 16,
+            is_float: false,
             bext_chunk: None,
             markers: Vec::new(),
             tempo: None,
@@ -524,22 +531,48 @@ impl AudioFile {
 
     /// Load audio file from a file path.
     ///
-    /// Automatically detects the file format (WAV or AIFF) based on the file header.
-    /// On success, populates all audio data and metadata. On failure, prints an error
-    /// message to stderr.
+    /// Same as [`try_load`](Self::try_load), but prints any error to stderr
+    /// instead of returning it. [`format`](Self::format) is
+    /// `FileFormat::None` afterwards if loading failed.
     ///
     /// # Arguments
     /// * `path` - Path to the audio file
     pub fn load(&mut self, path: &str) {
-        if let Ok(mut file) = std::fs::File::open(path) {
-            let mut buffer = vec![];
-            if let Err(error) = std::io::Read::read_to_end(&mut file, &mut buffer) {
-                eprintln!("{}", error);
-            } else {
-                self.load_bytes(&buffer);
+        if let Err(error) = self.try_load(path) {
+            eprintln!("ERROR: couldn't load {path}: {error}");
+        }
+    }
+
+    /// Load audio file from a file path.
+    ///
+    /// Automatically detects the file format (WAV or AIFF) based on the file
+    /// header. On success, replaces all audio data and metadata. On failure,
+    /// the previous audio data is kept and the format becomes
+    /// `FileFormat::None`.
+    ///
+    /// # Arguments
+    /// * `path` - Path to the audio file
+    pub fn try_load(&mut self, path: impl AsRef<std::path::Path>) -> Result<(), AudioFileError> {
+        match std::fs::read(path) {
+            Ok(data) => self.try_load_bytes(&data),
+            Err(error) => {
+                self.file_format = FileFormat::None;
+                Err(error.into())
             }
-        } else {
-            eprintln!("ERROR: Failed to open file: {}", path);
+        }
+    }
+
+    /// Save audio file to the specified path in the given format.
+    ///
+    /// Same as [`try_save`](Self::try_save), but prints any error to stderr
+    /// instead of returning it.
+    ///
+    /// # Arguments
+    /// * `path` - Destination file path
+    /// * `format` - Output format (`FileFormat::Wav` or `FileFormat::Aiff`)
+    pub fn save(&self, path: &str, format: FileFormat) {
+        if let Err(error) = self.try_save(path, format) {
+            eprintln!("ERROR: couldn't save {path}: {error}");
         }
     }
 
@@ -551,28 +584,59 @@ impl AudioFile {
     /// # Arguments
     /// * `path` - Destination file path
     /// * `format` - Output format (`FileFormat::Wav` or `FileFormat::Aiff`)
-    pub fn save(&self, path: &str, format: FileFormat) {
+    pub fn try_save(
+        &self,
+        path: impl AsRef<std::path::Path>,
+        format: FileFormat,
+    ) -> Result<(), AudioFileError> {
+        std::fs::write(path, self.to_bytes(format)?)?;
+        Ok(())
+    }
+
+    /// Encode the audio file into memory in the given format.
+    ///
+    /// # Arguments
+    /// * `format` - Output format (`FileFormat::Wav` or `FileFormat::Aiff`)
+    pub fn to_bytes(&self, format: FileFormat) -> Result<Vec<u8>, AudioFileError> {
         match format {
-            FileFormat::Wav => self.save_wav(path),
-            FileFormat::Aiff => self.save_aiff(path),
-            _ => {}
+            FileFormat::Wav => self.encode_wav(None),
+            FileFormat::Aiff => self.encode_aiff(),
+            _ => Err(AudioFileError::Unsupported("no output format selected")),
+        }
+    }
+
+    /// Load audio file from a byte slice.
+    ///
+    /// Same as [`try_load_bytes`](Self::try_load_bytes), but prints any error
+    /// to stderr instead of returning it.
+    ///
+    /// # Arguments
+    /// * `data` - Raw file bytes
+    pub fn load_bytes(&mut self, data: &[u8]) {
+        if let Err(error) = self.try_load_bytes(data) {
+            eprintln!("ERROR: {error}");
         }
     }
 
     /// Load audio file from a byte slice.
     ///
     /// Useful for loading audio from memory buffers or embedded resources.
-    /// Automatically detects the file format based on the header bytes.
+    /// Automatically detects the file format based on the header bytes. On
+    /// failure, the previous audio data is kept and the format becomes
+    /// `FileFormat::None`.
     ///
     /// # Arguments
     /// * `data` - Raw file bytes
-    pub fn load_bytes(&mut self, data: &[u8]) {
-        self.file_format = FileFormat::determine(data);
-        match self.file_format {
-            FileFormat::Wav => self.read_wav(data),
-            FileFormat::Aiff => self.read_aiff(data),
-            _ => {}
-        }
+    pub fn try_load_bytes(&mut self, data: &[u8]) -> Result<(), AudioFileError> {
+        let format = FileFormat::determine(data);
+        self.file_format = FileFormat::None;
+        *self = match format {
+            FileFormat::Wav => Self::decode_wav(data)?,
+            FileFormat::Aiff => Self::decode_aiff(data)?,
+            _ => return Err(AudioFileError::Invalid("not a WAV or AIFF file")),
+        };
+        self.file_format = format;
+        Ok(())
     }
 
     /// Get a read-only slice of samples for a specific channel.
@@ -629,10 +693,10 @@ impl AudioFile {
         }
     }
 
-    /// Convert a single channel to a thread-safe `Buffer` for DSP processing.
+    /// Copy a single channel into a `Buffer` for DSP processing.
     ///
-    /// Creates a new `Buffer` containing a copy of the channel data. The buffer
-    /// can be safely shared across threads for parallel processing.
+    /// The buffer is independent of this file, so it can be moved to another
+    /// thread for parallel processing.
     ///
     /// # Arguments
     /// * `channel` - Channel index to convert
@@ -660,7 +724,7 @@ impl AudioFile {
         }
     }
 
-    /// Convert all channels to thread-safe `Buffer` instances.
+    /// Copy all channels into independent `Buffer` instances.
     ///
     /// Useful for parallel processing of multi-channel audio. Each buffer
     /// is independent and can be processed in a separate thread.
@@ -772,6 +836,22 @@ impl AudioFile {
     /// * `bit_depth` - Bit depth value
     pub fn set_bit_depth(&mut self, bit_depth: usize) {
         self.bit_depth = bit_depth;
+    }
+
+    /// Check if samples are stored as IEEE float in the file.
+    pub fn is_float(&self) -> bool {
+        self.is_float
+    }
+
+    /// Choose IEEE float instead of integer samples for saving.
+    ///
+    /// Only applies to WAV files with a bit depth of 32. Float samples are not
+    /// clamped, so peaks above full scale survive.
+    ///
+    /// # Arguments
+    /// * `is_float` - `true` for IEEE float, `false` for integer PCM
+    pub fn set_float(&mut self, is_float: bool) {
+        self.is_float = is_float;
     }
 
     /// Set the sample rate in Hz.
@@ -937,545 +1017,253 @@ impl AudioFile {
     /// # Arguments
     /// * `path` - Destination file path
     pub fn save_bwf(&mut self, path: &str) {
-        // Ensure we have a bext chunk
-        if self.bext_chunk.is_none() {
-            self.bext_chunk = Some(BextChunk::new());
-        }
-        self.save_wav_internal(path, true);
-    }
-
-    fn read_wav(&mut self, buffer: &[u8]) {
-        if let Ok(header_chunk_id) = String::from_utf8(buffer[0..4].to_vec())
-            && header_chunk_id != "RIFF"
-        {
-            eprintln!("ERROR: Wrong header chunk id.");
-            return;
-        }
-        if let Ok(format) = String::from_utf8(buffer[8..12].to_vec())
-            && format != "WAVE"
-        {
-            eprintln!("ERROR: Wrong format.");
-            return;
-        }
-        let index_of_data_chunk = get_index_of_chunk(buffer, "data", 12, Endianness::Little);
-        let index_of_format_chunk = get_index_of_chunk(buffer, "fmt ", 12, Endianness::Little);
-        let index_of_xmlchunk = get_index_of_chunk(buffer, "iXML", 12, Endianness::Little);
-        let _format_chunk_id =
-            String::from_utf8(buffer[index_of_format_chunk..index_of_format_chunk + 4].to_vec());
-        let _format_chunk_size =
-            get_u32(buffer, index_of_format_chunk + 4, Endianness::Little) as usize;
-        let audio_format =
-            WavAudioFormat::from_num(
-                get_u16(buffer, index_of_format_chunk + 8, Endianness::Little) as usize,
-            );
-        let num_channels = get_u16(buffer, index_of_format_chunk + 10, Endianness::Little) as usize;
-        self.sample_rate = get_u32(buffer, index_of_format_chunk + 12, Endianness::Little) as usize;
-        let num_bytes_per_second =
-            get_u32(buffer, index_of_format_chunk + 16, Endianness::Little) as usize;
-        let num_bytes_per_block =
-            get_u16(buffer, index_of_format_chunk + 20, Endianness::Little) as usize;
-        self.bit_depth = get_u16(buffer, index_of_format_chunk + 22, Endianness::Little) as usize;
-
-        if self.bit_depth > size_of::<f32>() * 8 {
-            eprintln!(
-                "ERROR: you are trying to read a {}-bit file using a {}-bit sample type",
-                self.bit_depth,
-                size_of::<f32>() * 8
-            );
-            return;
-        }
-        if audio_format.is_none() {
-            eprintln!(
-                "ERROR: this .WAV file is encoded in a format that this library does not support at present"
-            );
-            return;
-        }
-        if !(1..=128).contains(&num_channels) {
-            eprintln!(
-                "ERROR: this WAV file seems to be an invalid number of channels (or corrupted?)"
-            );
-            return;
-        }
-        if num_bytes_per_second != num_channels * self.sample_rate * self.bit_depth / 8
-            || num_bytes_per_block != num_channels * num_bytes_per_second
-        {
-            eprintln!("ERROR: the header data in this WAV file seems to be inconsistent");
-            return;
-        }
-        if self.bit_depth != 8
-            && self.bit_depth != 16
-            && self.bit_depth != 24
-            && self.bit_depth != 32
-        {
-            eprintln!("ERROR: this file has a bit depth that is not 8, 16, 24 or 32 bits");
-            return;
-        }
-        let num_bytes_per_sample = self.bit_depth / 8;
-
-        let _data_chunk_id =
-            String::from_utf8(buffer[index_of_data_chunk..index_of_data_chunk + 4].to_vec());
-        let data_chunk_size = get_u32(buffer, index_of_data_chunk + 4, Endianness::Little) as usize;
-        let num_samples = data_chunk_size / (num_channels * self.bit_depth / 8);
-        let samples_start_index = index_of_data_chunk + 8;
-
-        self.audio_buffer.clear();
-        self.audio_buffer.resize(num_channels, vec![]);
-
-        for index in 0..num_samples {
-            for channel in 0..num_channels {
-                let sample_index = samples_start_index
-                    + num_bytes_per_block * index
-                    + channel * num_bytes_per_sample;
-
-                if sample_index + (self.bit_depth / 8) > buffer.len() {
-                    eprintln!(
-                        "ERROR: read file error as the metadata indicates more samples than there are in the file data"
-                    );
-                    return;
-                }
-
-                if self.bit_depth == 8 {
-                    self.audio_buffer[channel]
-                        .push(buffer[sample_index].cast_signed() as f32 / i8::MAX as f32);
-                } else if self.bit_depth == 16 {
-                    let sample = get_u16(buffer, sample_index, Endianness::Little).cast_signed();
-                    let sample = sample as f32 / i16::MAX as f32;
-                    self.audio_buffer[channel].push(sample);
-                } else if self.bit_depth == 24 {
-                    let mut sample = (((buffer[sample_index + 2] as u32) << 16)
-                        | ((buffer[sample_index + 1] as u32) << 8)
-                        | buffer[sample_index] as u32)
-                        .cast_signed();
-                    if sample & 0x800000 == 0 {
-                        sample |= !0xFFFFFF
-                    };
-                    self.audio_buffer[channel].push(sample as f32 / 8388607.0);
-                } else if self.bit_depth == 32 {
-                    let sample = get_u32(buffer, sample_index, Endianness::Little);
-                    if audio_format.unwrap() == WavAudioFormat::IEEEFloat {
-                        self.audio_buffer[channel].push(f32::from_bits(sample));
-                    } else {
-                        self.audio_buffer[channel]
-                            .push(sample.cast_signed() as f32 / i32::MAX as f32);
-                    }
-                } else {
-                    eprintln!("ERROR: Wrong bit depth detected.");
-                    return;
-                }
-            }
-        }
-        // Read iXML chunk
-        if index_of_xmlchunk > 0 {
-            let chunk_size = get_u32(buffer, index_of_xmlchunk + 4, Endianness::Little) as usize;
-            if let Ok(chunk) = String::from_utf8(
-                buffer[index_of_xmlchunk + 8..index_of_xmlchunk + 8 + chunk_size].to_vec(),
-            ) {
-                self.xml_chunk = chunk;
-            }
-        }
-
-        // Read BWF bext chunk
-        let index_of_bext = get_index_of_chunk(buffer, "bext", 12, Endianness::Little);
-        if index_of_bext > 0 {
-            self.bext_chunk = Some(read_bext_chunk(buffer, index_of_bext));
-        }
-
-        // Read cue chunk (markers)
-        let index_of_cue = get_index_of_chunk(buffer, "cue ", 12, Endianness::Little);
-        if index_of_cue > 0 {
-            self.markers = read_cue_chunk(buffer, index_of_cue);
-
-            // Try to read marker labels from LIST/adtl chunk
-            let index_of_list = get_index_of_chunk(buffer, "LIST", 12, Endianness::Little);
-            if index_of_list > 0 {
-                read_marker_labels(buffer, index_of_list, &mut self.markers);
-            }
-        }
-
-        // Read tempo from acid chunk (used by many DAWs)
-        let index_of_acid = get_index_of_chunk(buffer, "acid", 12, Endianness::Little);
-        if index_of_acid > 0 {
-            self.tempo = read_acid_chunk(buffer, index_of_acid);
+        if let Err(error) = self.try_save_bwf(path) {
+            eprintln!("ERROR: couldn't save {path}: {error}");
         }
     }
-    fn read_aiff(&mut self, buffer: &[u8]) {
-        if let Ok(header_chunk_id) = String::from_utf8(buffer[0..4].to_vec())
-            && header_chunk_id != "FORM"
-        {
-            eprintln!("ERROR: Wrong header chunk id.");
-            return;
+
+    /// Save audio file as BWF, returning any error.
+    ///
+    /// See [`save_bwf`](Self::save_bwf).
+    ///
+    /// # Arguments
+    /// * `path` - Destination file path
+    pub fn try_save_bwf(
+        &mut self,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<(), AudioFileError> {
+        let bext = self.bext_chunk.get_or_insert_with(BextChunk::new).clone();
+        std::fs::write(path, self.encode_wav(Some(&bext))?)?;
+        Ok(())
+    }
+
+    fn decode_wav(data: &[u8]) -> Result<Self, AudioFileError> {
+        let chunks = read_chunks(data, Endianness::Little);
+
+        let format = find_chunk(&chunks, b"fmt ")
+            .filter(|chunk| chunk.len() >= 16)
+            .ok_or(AudioFileError::Invalid("missing fmt chunk"))?;
+        let mut format_tag = get_u16(format, 0, Endianness::Little);
+        if format_tag == WAVE_FORMAT_EXTENSIBLE {
+            // The real format is the first field of the SubFormat GUID.
+            if format.len() < 26 {
+                return Err(AudioFileError::Invalid("truncated extensible fmt chunk"));
+            }
+            format_tag = get_u16(format, 24, Endianness::Little);
         }
-        let audio_format = if let Ok(format) = String::from_utf8(buffer[8..12].to_vec()) {
-            if format == "AIFF" {
-                AIFFAudioFormat::Uncompressed
-            } else if format == "AIFC" {
-                AIFFAudioFormat::Compressed
+        let num_channels = get_u16(format, 2, Endianness::Little) as usize;
+        let sample_rate = get_u32(format, 4, Endianness::Little) as usize;
+        let block_align = get_u16(format, 12, Endianness::Little) as usize;
+        let bit_depth = get_u16(format, 14, Endianness::Little) as usize;
+
+        if num_channels == 0 {
+            return Err(AudioFileError::Invalid("no channels"));
+        }
+        if block_align != num_channels * bit_depth / 8 {
+            return Err(AudioFileError::Invalid("inconsistent block size"));
+        }
+        let encoding = match (format_tag, bit_depth) {
+            (WAVE_FORMAT_PCM, 8) => SampleEncoding::Unsigned8,
+            (WAVE_FORMAT_PCM, 16) => SampleEncoding::Signed16,
+            (WAVE_FORMAT_PCM, 24) => SampleEncoding::Signed24,
+            (WAVE_FORMAT_PCM, 32) => SampleEncoding::Signed32,
+            (WAVE_FORMAT_IEEE_FLOAT, 32) => SampleEncoding::Float32,
+            (WAVE_FORMAT_IEEE_FLOAT, 64) => SampleEncoding::Float64,
+            (WAVE_FORMAT_ALAW, 8) => SampleEncoding::ALaw,
+            (WAVE_FORMAT_MULAW, 8) => SampleEncoding::MuLaw,
+            _ => return Err(AudioFileError::Unsupported("sample format")),
+        };
+        let samples = find_chunk(&chunks, b"data")
+            .ok_or(AudioFileError::Invalid("missing or truncated data chunk"))?;
+
+        let mut markers = find_chunk(&chunks, b"cue ").map_or_else(Vec::new, read_cue_chunk);
+        for (_, chunk) in chunks.iter().filter(|(id, _)| id == b"LIST") {
+            read_marker_labels(chunk, &mut markers);
+        }
+
+        Ok(Self {
+            audio_buffer: decode_samples(samples, num_channels, encoding, Endianness::Little),
+            xml_chunk: read_xml_chunk(&chunks),
+            file_format: FileFormat::Wav,
+            sample_rate,
+            bit_depth,
+            is_float: encoding.is_float(),
+            bext_chunk: find_chunk(&chunks, b"bext").and_then(read_bext_chunk),
+            markers,
+            tempo: find_chunk(&chunks, b"acid").and_then(read_acid_chunk),
+        })
+    }
+
+    fn decode_aiff(data: &[u8]) -> Result<Self, AudioFileError> {
+        let chunks = read_chunks(data, Endianness::Big);
+
+        let common = find_chunk(&chunks, b"COMM")
+            .filter(|chunk| chunk.len() >= 18)
+            .ok_or(AudioFileError::Invalid("missing COMM chunk"))?;
+        let num_channels = get_u16(common, 0, Endianness::Big) as usize;
+        let num_frames = get_u32(common, 2, Endianness::Big) as usize;
+        let bit_depth = get_u16(common, 6, Endianness::Big) as usize;
+        let sample_rate = read_extended(common[8..18].try_into().unwrap());
+
+        // Plain AIFF has no compression type; AIFC names one after the rate.
+        let compression = if &data[8..12] == b"AIFC" {
+            common
+                .get(18..22)
+                .ok_or(AudioFileError::Invalid("missing AIFC compression type"))?
+        } else {
+            b"NONE"
+        };
+        let (encoding, endianness) = match (compression, bit_depth) {
+            (b"NONE" | b"twos", 8) => (SampleEncoding::Signed8, Endianness::Big),
+            (b"NONE" | b"twos", 16) => (SampleEncoding::Signed16, Endianness::Big),
+            (b"NONE" | b"twos", 24) => (SampleEncoding::Signed24, Endianness::Big),
+            (b"NONE" | b"twos", 32) => (SampleEncoding::Signed32, Endianness::Big),
+            (b"sowt", 8) => (SampleEncoding::Signed8, Endianness::Little),
+            (b"sowt", 16) => (SampleEncoding::Signed16, Endianness::Little),
+            (b"sowt", 24) => (SampleEncoding::Signed24, Endianness::Little),
+            (b"sowt", 32) => (SampleEncoding::Signed32, Endianness::Little),
+            (b"fl32" | b"FL32", 32) => (SampleEncoding::Float32, Endianness::Big),
+            (b"fl64" | b"FL64", 64) => (SampleEncoding::Float64, Endianness::Big),
+            _ => return Err(AudioFileError::Unsupported("sample format")),
+        };
+        if num_channels == 0 {
+            return Err(AudioFileError::Invalid("no channels"));
+        }
+        if sample_rate == 0 {
+            return Err(AudioFileError::Invalid("sample rate is zero"));
+        }
+
+        let samples = if num_frames == 0 {
+            &[][..] // The SSND chunk is optional when there is no audio.
+        } else {
+            let sound = find_chunk(&chunks, b"SSND")
+                .filter(|chunk| chunk.len() >= 8)
+                .ok_or(AudioFileError::Invalid("missing or truncated SSND chunk"))?;
+            let offset = get_u32(sound, 0, Endianness::Big) as usize;
+            let size = num_frames
+                .checked_mul(num_channels * encoding.size())
+                .ok_or(AudioFileError::Invalid("impossible sample count"))?;
+            sound[8..]
+                .get(offset..)
+                .and_then(|samples| samples.get(..size))
+                .ok_or(AudioFileError::Invalid(
+                    "fewer samples than the header promises",
+                ))?
+        };
+
+        Ok(Self {
+            audio_buffer: decode_samples(samples, num_channels, encoding, endianness),
+            xml_chunk: read_xml_chunk(&chunks),
+            file_format: FileFormat::Aiff,
+            sample_rate,
+            bit_depth,
+            is_float: encoding.is_float(),
+            bext_chunk: None,
+            markers: Vec::new(),
+            tempo: None,
+        })
+    }
+
+    fn encode_wav(&self, bext: Option<&BextChunk>) -> Result<Vec<u8>, AudioFileError> {
+        let is_float = self.is_float && self.bit_depth == 32;
+        let encoding = match self.bit_depth {
+            8 => SampleEncoding::Unsigned8,
+            16 => SampleEncoding::Signed16,
+            24 => SampleEncoding::Signed24,
+            32 if is_float => SampleEncoding::Float32,
+            32 => SampleEncoding::Signed32,
+            _ => return Err(AudioFileError::Unsupported("bit depth")),
+        };
+        let block_align = self.num_channel() * encoding.size();
+
+        let mut buffer = Vec::with_capacity(self.num_sample() * block_align + 1024);
+        buffer.extend_from_slice(b"RIFF\0\0\0\0WAVE");
+
+        // The bext chunk (BWF) should come early in the file.
+        if let Some(bext) = bext {
+            write_chunk(&mut buffer, b"bext", Endianness::Little, |buffer| {
+                write_bext_chunk(buffer, bext);
+            })?;
+        }
+        write_chunk(&mut buffer, b"fmt ", Endianness::Little, |buffer| {
+            let format_tag = if is_float {
+                WAVE_FORMAT_IEEE_FLOAT
             } else {
-                AIFFAudioFormat::Error
-            }
-        } else {
-            eprintln!("ERROR: Wrong format.");
-            return;
-        };
-        let index_of_comm_chunk = get_index_of_chunk(buffer, "COMM", 12, Endianness::Big);
-        let index_of_sound_data_chunk = get_index_of_chunk(buffer, "SSND", 12, Endianness::Big);
-        let index_of_xmlchunk = get_index_of_chunk(buffer, "iXML", 12, Endianness::Big);
-
-        if index_of_sound_data_chunk == 0
-            || index_of_comm_chunk == 0
-            || audio_format == AIFFAudioFormat::Error
-        {
-            eprintln!("ERROR: this doesn't seem to be a valid AIFF file");
-            return;
-        }
-
-        let _comm_chunk_id =
-            String::from_utf8(buffer[index_of_comm_chunk..index_of_comm_chunk + 4].to_vec());
-        let _comm_chunk_size = get_u32(buffer, index_of_comm_chunk + 4, Endianness::Big) as usize;
-        let num_channels = get_u16(buffer, index_of_comm_chunk + 8, Endianness::Big) as usize;
-        let num_samples_per_channel =
-            get_u32(buffer, index_of_comm_chunk + 10, Endianness::Big) as usize;
-
-        self.bit_depth = get_u16(buffer, index_of_comm_chunk + 14, Endianness::Big) as usize;
-        self.sample_rate = get_aiff_sample_rate(buffer, index_of_comm_chunk + 16);
-
-        if self.bit_depth > size_of::<f32>() * 8 {
-            eprintln!(
-                "ERROR: you are trying to read a {}-bit file using a {}-bit sample type",
-                self.bit_depth,
-                size_of::<f32>() * 8
+                WAVE_FORMAT_PCM
+            };
+            set_u16(buffer, format_tag, Endianness::Little);
+            set_u16(buffer, self.num_channel() as u16, Endianness::Little);
+            set_u32(buffer, self.sample_rate as u32, Endianness::Little);
+            set_u32(
+                buffer,
+                (self.sample_rate * block_align) as u32,
+                Endianness::Little,
             );
-            return;
-        }
-        if self.sample_rate == 0 {
-            eprintln!("ERROR: this AIFF file has an unsupported sample rate");
-            return;
-        }
-        if !(1..=2).contains(&num_channels) {
-            eprintln!(
-                "ERROR: this AIFF file seems to be neither mono nor stereo (perhaps multi-track, or corrupted?)"
-            );
-            return;
-        }
-        if self.bit_depth != 8
-            && self.bit_depth != 16
-            && self.bit_depth != 24
-            && self.bit_depth != 32
-        {
-            eprintln!("ERROR: this file has a bit depth that is not 8, 16, 24 or 32 bits");
-            return;
-        }
-        let _sound_data_chunk_id = String::from_utf8(
-            buffer[index_of_sound_data_chunk..index_of_sound_data_chunk + 4].to_vec(),
-        );
-        let sound_data_chunk_size =
-            get_u32(buffer, index_of_sound_data_chunk + 4, Endianness::Big) as usize;
-        let offset = get_u32(buffer, index_of_sound_data_chunk + 8, Endianness::Big) as usize;
-        let _block_size = get_u32(buffer, index_of_sound_data_chunk + 12, Endianness::Big) as usize;
-        let num_bytes_per_sample = self.bit_depth / 8;
-        let num_bytes_per_frame = num_bytes_per_sample * num_channels;
-        let total_num_audio_sample_bytes = num_samples_per_channel * num_bytes_per_frame;
-        let samples_start_index = index_of_sound_data_chunk + 16 + offset;
-
-        if sound_data_chunk_size - 8 != total_num_audio_sample_bytes
-            || total_num_audio_sample_bytes > buffer.len() - samples_start_index
-        {
-            eprintln!("ERROR: the metadatafor this file doesn't seem right");
-            return;
-        }
-        self.audio_buffer.clear();
-        self.audio_buffer.resize(num_channels, vec![]);
-
-        for index in 0..num_samples_per_channel {
-            for channel in 0..num_channels {
-                let sample_index = samples_start_index
-                    + (num_bytes_per_frame * index)
-                    + channel * num_bytes_per_sample;
-
-                if sample_index + self.bit_depth / 8 > buffer.len() {
-                    eprintln!(
-                        "ERROR: read file error as the metadata indicates more samples than there are in the file data"
-                    );
-                    return;
-                }
-
-                if self.bit_depth == 8 {
-                    self.audio_buffer[channel]
-                        .push(buffer[sample_index].cast_signed() as f32 / i8::MAX as f32);
-                } else if self.bit_depth == 16 {
-                    self.audio_buffer[channel].push(
-                        get_u16(buffer, sample_index, Endianness::Big) as f32 / u16::MAX as f32,
-                    );
-                } else if self.bit_depth == 24 {
-                    let mut sample = ((buffer[sample_index] as i32) << 16)
-                        | ((buffer[sample_index + 1] as i32) << 8)
-                        | buffer[sample_index + 2] as i32;
-
-                    if sample & 0x800000 == 0 {
-                        sample |= !0xFFFFFF;
-                    }
-                    self.audio_buffer[channel].push(sample as f32 / 8388607.0);
-                } else if self.bit_depth == 32 {
-                    let sample = get_u32(buffer, sample_index, Endianness::Big);
-
-                    if audio_format == AIFFAudioFormat::Compressed {
-                        self.audio_buffer[channel].push(f32::from_bits(sample));
-                    } else {
-                        self.audio_buffer[channel]
-                            .push(sample.cast_signed() as f32 / i32::MAX as f32)
-                    }
-                } else {
-                    eprintln!("ERROR: Wrong bit depth detected.");
-                    return;
-                }
+            set_u16(buffer, block_align as u16, Endianness::Little);
+            set_u16(buffer, self.bit_depth as u16, Endianness::Little);
+        })?;
+        if !self.markers.is_empty() {
+            write_chunk(&mut buffer, b"cue ", Endianness::Little, |buffer| {
+                write_cue_chunk(buffer, &self.markers);
+            })?;
+            if self.markers.iter().any(|marker| !marker.label.is_empty()) {
+                write_chunk(&mut buffer, b"LIST", Endianness::Little, |buffer| {
+                    write_marker_labels(buffer, &self.markers);
+                })?;
             }
         }
-        let chunk_size = get_u32(buffer, index_of_xmlchunk + 4, Endianness::Little) as usize;
-        if let Ok(xml) = String::from_utf8(
-            buffer[index_of_xmlchunk + 8..index_of_xmlchunk + 8 + chunk_size].to_vec(),
-        ) {
-            self.xml_chunk = xml;
+        if let Some(tempo) = &self.tempo {
+            write_chunk(&mut buffer, b"acid", Endianness::Little, |buffer| {
+                write_acid_chunk(buffer, tempo, self.num_sample(), self.sample_rate);
+            })?;
         }
-    }
-    fn save_wav(&self, path: &str) {
-        self.save_wav_internal(path, false);
+        write_chunk(&mut buffer, b"data", Endianness::Little, |buffer| {
+            encode_samples(buffer, &self.audio_buffer, encoding, Endianness::Little);
+        })?;
+        self.write_xml_chunk(&mut buffer, Endianness::Little)?;
+        finish_file(&mut buffer, Endianness::Little)?;
+        Ok(buffer)
     }
 
-    fn save_wav_internal(&self, path: &str, include_bwf: bool) {
-        let mut buffer = vec![];
-
-        let data_chunk_size = self.num_sample() * self.num_channel() * self.bit_depth / 8;
-        let audio_format = WavAudioFormat::PCM;
-        let format_chunk_size = 16;
-        let i_xmlchunk_size = self.xml_chunk.len();
-
-        // Calculate BWF chunk sizes
-        let bext_chunk_size = if include_bwf && let Some(bext) = self.bext_chunk.as_ref() {
-            602 + bext.coding_history.len() // Fixed header + coding history
-        } else {
-            0
+    fn encode_aiff(&self) -> Result<Vec<u8>, AudioFileError> {
+        let encoding = match self.bit_depth {
+            8 => SampleEncoding::Signed8,
+            16 => SampleEncoding::Signed16,
+            24 => SampleEncoding::Signed24,
+            32 => SampleEncoding::Signed32,
+            _ => return Err(AudioFileError::Unsupported("bit depth")),
         };
 
-        let (cue_chunk_size, list_chunk_size) = if !self.markers.is_empty() {
-            let cue_size = 4 + self.markers.len() * 24; // num_cues + cue entries
-            let mut list_size = 4; // "adtl"
-            for marker in &self.markers {
-                if !marker.label.is_empty() {
-                    let label_len = marker.label.len() + 1; // +1 for null terminator
-                    let padded_len = if label_len % 2 == 1 {
-                        label_len + 1
-                    } else {
-                        label_len
-                    };
-                    list_size += 8 + 4 + padded_len; // chunk header + cue id + label
-                }
-            }
-            (cue_size, if list_size > 4 { list_size } else { 0 })
-        } else {
-            (0, 0)
-        };
-
-        let acid_chunk_size = if self.tempo.is_some() { 24 } else { 0 };
-
-        set_string(&mut buffer, "RIFF");
-        let mut file_size_in_bytes = 4 + format_chunk_size + 8 + 8 + data_chunk_size;
-        if i_xmlchunk_size > 0 {
-            file_size_in_bytes += 8 + i_xmlchunk_size;
-        }
-        if bext_chunk_size > 0 {
-            file_size_in_bytes += 8 + bext_chunk_size;
-        }
-        if cue_chunk_size > 0 {
-            file_size_in_bytes += 8 + cue_chunk_size;
-        }
-        if list_chunk_size > 0 {
-            file_size_in_bytes += 8 + list_chunk_size;
-        }
-        if acid_chunk_size > 0 {
-            file_size_in_bytes += 8 + acid_chunk_size;
-        }
-
-        set_u32(&mut buffer, file_size_in_bytes as u32, Endianness::Little);
-        set_string(&mut buffer, "WAVE");
-
-        // Write bext chunk (BWF) - should come early in the file
-        if bext_chunk_size > 0 {
-            write_bext_chunk(&mut buffer, self.bext_chunk.as_ref().unwrap());
-        }
-
-        // Write fmt chunk
-        set_string(&mut buffer, "fmt ");
-        set_u32(&mut buffer, format_chunk_size as u32, Endianness::Little);
-        set_u16(
-            &mut buffer,
-            audio_format.to_num() as u16,
-            Endianness::Little,
-        );
-        set_u16(&mut buffer, self.num_channel() as u16, Endianness::Little);
-        set_u32(&mut buffer, self.sample_rate as u32, Endianness::Little);
-        set_u32(
-            &mut buffer,
-            (self.num_channel() * self.sample_rate * self.bit_depth / 8) as u32,
-            Endianness::Little,
-        );
-        set_u16(
-            &mut buffer,
-            (self.num_channel() * (self.bit_depth / 8)) as u16,
-            Endianness::Little,
-        );
-        set_u16(&mut buffer, self.bit_depth as u16, Endianness::Little);
-
-        // Write cue chunk (markers)
-        if cue_chunk_size > 0 {
-            write_cue_chunk(&mut buffer, &self.markers);
-        }
-
-        // Write LIST/adtl chunk (marker labels)
-        if list_chunk_size > 0 {
-            write_list_adtl_chunk(&mut buffer, &self.markers);
-        }
-
-        // Write acid chunk (tempo)
-        if acid_chunk_size > 0 {
-            write_acid_chunk(
-                &mut buffer,
-                self.tempo.as_ref().unwrap(),
-                self.num_sample(),
-                self.sample_rate,
-            );
-        }
-
-        // Write data chunk
-        set_string(&mut buffer, "data");
-        set_u32(&mut buffer, data_chunk_size as u32, Endianness::Little);
-
-        for index in 0..self.num_sample() {
-            for channel in 0..self.num_channel() {
-                let sample = self.audio_buffer[channel][index].clamp(-1.0, 1.0);
-                if self.bit_depth == 8 {
-                    buffer.push(((sample * i8::MAX as f32) as i8).cast_unsigned());
-                } else if self.bit_depth == 16 {
-                    set_u16(
-                        &mut buffer,
-                        ((sample * i16::MAX as f32) as i16).cast_unsigned(),
-                        Endianness::Little,
-                    );
-                } else if self.bit_depth == 24 {
-                    let mut bytes = [0; 3];
-                    let sample = (sample * 8388607.0) as i32;
-
-                    bytes[2] = (sample >> 16 & 0xFF) as u8;
-                    bytes[1] = (sample >> 8 & 0xFF) as u8;
-                    bytes[0] = (sample & 0xFF) as u8;
-
-                    buffer.extend_from_slice(&bytes);
-                } else if self.bit_depth == 32 {
-                    set_u32(
-                        &mut buffer,
-                        ((sample * i32::MAX as f32) as i32).cast_unsigned(),
-                        Endianness::Little,
-                    );
-                } else {
-                    eprintln!("ERROR: Trying to write a file with unsupported bit depth");
-                    return;
-                }
-            }
-        }
-
-        // Write iXML chunk
-        if i_xmlchunk_size > 0 {
-            set_string(&mut buffer, "iXML");
-            set_u32(&mut buffer, i_xmlchunk_size as u32, Endianness::Little);
-            set_string(&mut buffer, &self.xml_chunk);
-        }
-
-        if let Ok(mut file) = std::fs::File::create(path) {
-            if let Err(error) = std::io::Write::write(&mut file, &buffer) {
-                eprintln!(
-                    "ERROR: couldn't save file to {} from error : {}",
-                    path, error
-                );
-            }
-        } else {
-            eprintln!("ERROR: couldn't create file to {}", path);
-        }
+        let size = self.num_sample() * self.num_channel() * encoding.size();
+        let mut buffer = Vec::with_capacity(size + 1024);
+        buffer.extend_from_slice(b"FORM\0\0\0\0AIFF");
+        write_chunk(&mut buffer, b"COMM", Endianness::Big, |buffer| {
+            set_u16(buffer, self.num_channel() as u16, Endianness::Big);
+            set_u32(buffer, self.num_sample() as u32, Endianness::Big);
+            set_u16(buffer, self.bit_depth as u16, Endianness::Big);
+            buffer.extend_from_slice(&write_extended(self.sample_rate));
+        })?;
+        write_chunk(&mut buffer, b"SSND", Endianness::Big, |buffer| {
+            set_u32(buffer, 0, Endianness::Big); // Offset
+            set_u32(buffer, 0, Endianness::Big); // Block size
+            encode_samples(buffer, &self.audio_buffer, encoding, Endianness::Big);
+        })?;
+        self.write_xml_chunk(&mut buffer, Endianness::Big)?;
+        finish_file(&mut buffer, Endianness::Big)?;
+        Ok(buffer)
     }
-    fn save_aiff(&self, path: &str) {
-        let mut buffer = vec![];
 
-        let num_bytes_per_sample = self.bit_depth / 8;
-        let num_bytes_per_frame = num_bytes_per_sample * self.num_channel();
-        let total_num_audio_sample_bytes = self.num_sample() * num_bytes_per_frame;
-        let sound_data_chunk_size = total_num_audio_sample_bytes + 8;
-        let i_xmlchunk_size = self.xml_chunk.len();
-
-        set_string(&mut buffer, "FORM");
-        let mut file_size_in_bytes = 4 + 26 + 16 + total_num_audio_sample_bytes;
-        if i_xmlchunk_size > 0 {
-            file_size_in_bytes += 8 + i_xmlchunk_size;
+    fn write_xml_chunk(
+        &self,
+        buffer: &mut Vec<u8>,
+        endianness: Endianness,
+    ) -> Result<(), AudioFileError> {
+        if self.xml_chunk.is_empty() {
+            return Ok(());
         }
-
-        set_u32(&mut buffer, file_size_in_bytes as u32, Endianness::Big);
-
-        set_string(&mut buffer, "AIFF");
-        set_string(&mut buffer, "COMM");
-        set_u32(&mut buffer, 18, Endianness::Big);
-        set_u16(&mut buffer, self.num_channel() as u16, Endianness::Big);
-        set_u32(&mut buffer, self.num_sample() as u32, Endianness::Big);
-        set_u16(&mut buffer, self.bit_depth as u16, Endianness::Big);
-        set_aiff_sample_rate(&mut buffer, self.sample_rate);
-        set_string(&mut buffer, "SSND");
-        set_u32(&mut buffer, sound_data_chunk_size as u32, Endianness::Big);
-        set_u32(&mut buffer, 0, Endianness::Big);
-        set_u32(&mut buffer, 0, Endianness::Big);
-
-        for index in 0..self.num_sample() {
-            for channel in 0..self.num_channel() {
-                let sample = self.audio_buffer[channel][index].clamp(-1.0, 1.0);
-                if self.bit_depth == 8 {
-                    buffer.push(((sample * i8::MAX as f32) as i8).cast_unsigned());
-                } else if self.bit_depth == 16 {
-                    set_u16(
-                        &mut buffer,
-                        ((sample * i16::MAX as f32) as i16).cast_unsigned(),
-                        Endianness::Big,
-                    );
-                } else if self.bit_depth == 24 {
-                    let mut bytes = [0; 3];
-                    let sample = (sample * 8388607.0) as i32;
-
-                    bytes[0] = (sample >> 16 & 0xFF) as u8;
-                    bytes[1] = (sample >> 8 & 0xFF) as u8;
-                    bytes[2] = (sample & 0xFF) as u8;
-
-                    buffer.extend(&bytes);
-                } else if self.bit_depth == 32 {
-                    set_u32(
-                        &mut buffer,
-                        ((sample * i32::MAX as f32) as i32).cast_unsigned(),
-                        Endianness::Big,
-                    );
-                } else {
-                    eprintln!("Trying to write a file with unsupported bit depth");
-                    return;
-                }
-            }
-        }
-        if i_xmlchunk_size > 0 {
-            set_string(&mut buffer, "iXML");
-            set_u32(&mut buffer, i_xmlchunk_size as u32, Endianness::Big);
-            set_string(&mut buffer, &self.xml_chunk);
-        }
-        if let Ok(mut file) = std::fs::File::create(path) {
-            if let Err(error) = std::io::Write::write(&mut file, &buffer) {
-                eprintln!(
-                    "ERROR: couldn't save file to {} from error : {}",
-                    path, error
-                );
-            }
-        } else {
-            eprintln!("ERROR: couldn't create file to {}", path);
-        }
+        write_chunk(buffer, b"iXML", endianness, |buffer| {
+            buffer.extend_from_slice(self.xml_chunk.as_bytes());
+        })
     }
 }
 impl Default for AudioFile {
@@ -1486,6 +1274,7 @@ impl Default for AudioFile {
             file_format: FileFormat::NotLoaded,
             sample_rate: 44100,
             bit_depth: 16,
+            is_float: false,
             bext_chunk: None,
             markers: Vec::new(),
             tempo: None,
@@ -1493,352 +1282,425 @@ impl Default for AudioFile {
     }
 }
 
-#[inline]
-fn ten_byte_match(buffer1: &[u8], start1: usize, buffer2: &[u8], start2: usize) -> bool {
-    for index in 0..10 {
-        if buffer1[start1 + index] != buffer2[start2 + index] {
-            return false;
+// ==========================================
+// Sample Encoding
+// ==========================================
+
+const WAVE_FORMAT_PCM: u16 = 0x0001;
+const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
+const WAVE_FORMAT_ALAW: u16 = 0x0006;
+const WAVE_FORMAT_MULAW: u16 = 0x0007;
+const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+
+/// How one sample is stored in a file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SampleEncoding {
+    Unsigned8,
+    Signed8,
+    Signed16,
+    Signed24,
+    Signed32,
+    Float32,
+    Float64,
+    ALaw,
+    MuLaw,
+}
+impl SampleEncoding {
+    /// Size of one sample in bytes.
+    fn size(self) -> usize {
+        match self {
+            Self::Unsigned8 | Self::Signed8 | Self::ALaw | Self::MuLaw => 1,
+            Self::Signed16 => 2,
+            Self::Signed24 => 3,
+            Self::Signed32 | Self::Float32 => 4,
+            Self::Float64 => 8,
         }
     }
-    true
-}
 
-#[inline]
-fn get_aiff_sample_rate(buffer: &[u8], start: usize) -> usize {
-    for table in &AIFF_SAMPLE_RATE_TABLE {
-        if ten_byte_match(buffer, start, &table.1, 0) {
-            return table.0;
-        }
+    fn is_float(self) -> bool {
+        matches!(self, Self::Float32 | Self::Float64)
     }
-    eprintln!("ERROR: Sample rate not detected.");
-    0
 }
 
-#[inline]
-fn set_aiff_sample_rate(buffer: &mut Vec<u8>, sample_rate: usize) {
-    for data in &AIFF_SAMPLE_RATE_TABLE {
-        if data.0 == sample_rate {
-            buffer.extend_from_slice(&data.1);
-            return;
-        }
+const I24_MAX: f64 = 8_388_607.0;
+
+/// Split interleaved file data into one normalized `f32` vector per channel.
+fn decode_samples(
+    data: &[u8],
+    channels: usize,
+    encoding: SampleEncoding,
+    endianness: Endianness,
+) -> Vec<Vec<f32>> {
+    // The format is matched once here, so each loop below is monomorphic.
+    fn split<const N: usize>(
+        data: &[u8],
+        channels: usize,
+        endianness: Endianness,
+        decode: impl Fn([u8; N]) -> f32,
+    ) -> Vec<Vec<f32>> {
+        (0..channels)
+            .map(|channel| {
+                data.chunks_exact(channels * N)
+                    .map(|frame| {
+                        let mut bytes = [0; N];
+                        bytes.copy_from_slice(&frame[channel * N..(channel + 1) * N]);
+                        if endianness == Endianness::Big {
+                            bytes.reverse();
+                        }
+                        decode(bytes)
+                    })
+                    .collect()
+            })
+            .collect()
     }
-    eprintln!("ERROR: Sample rate not matching.");
-}
 
-#[inline]
-fn set_string(buffer: &mut Vec<u8>, string: &str) {
-    buffer.extend_from_slice(string.as_bytes());
-}
-
-#[inline]
-fn get_index_of_chunk(buffer: &[u8], chunk: &str, start: usize, endianness: Endianness) -> usize {
-    let datalen = 4;
-
-    if chunk.len() != datalen {
-        eprintln!("ERROR: Invalid chunk header ID string");
-        return 0;
+    // The most negative integer is one step beyond -1.0, hence the `max`.
+    match encoding {
+        SampleEncoding::Unsigned8 => split(data, channels, endianness, |[byte]| {
+            ((byte as f32 - 128.0) / i8::MAX as f32).max(-1.0)
+        }),
+        SampleEncoding::Signed8 => split(data, channels, endianness, |bytes| {
+            (i8::from_le_bytes(bytes) as f32 / i8::MAX as f32).max(-1.0)
+        }),
+        SampleEncoding::Signed16 => split(data, channels, endianness, |bytes| {
+            (i16::from_le_bytes(bytes) as f32 / i16::MAX as f32).max(-1.0)
+        }),
+        SampleEncoding::Signed24 => split(data, channels, endianness, |[a, b, c]| {
+            // Placed in the top three bytes, so the shift extends the sign.
+            let sample = i32::from_le_bytes([0, a, b, c]) >> 8;
+            (sample as f64 / I24_MAX).max(-1.0) as f32
+        }),
+        SampleEncoding::Signed32 => split(data, channels, endianness, |bytes| {
+            (i32::from_le_bytes(bytes) as f64 / i32::MAX as f64).max(-1.0) as f32
+        }),
+        SampleEncoding::Float32 => split(data, channels, endianness, f32::from_le_bytes),
+        SampleEncoding::Float64 => split(data, channels, endianness, |bytes| {
+            f64::from_le_bytes(bytes) as f32
+        }),
+        SampleEncoding::ALaw => split(data, channels, endianness, |[byte]| decode_alaw(byte)),
+        SampleEncoding::MuLaw => split(data, channels, endianness, |[byte]| decode_mulaw(byte)),
     }
-
-    let mut index = start;
-    while index < buffer.len() - datalen {
-        if &buffer[index..index + datalen] == chunk.as_bytes() {
-            return index;
-        }
-        index += datalen;
-        if (index + 4) >= buffer.len() {
-            eprintln!("ERROR: Chunk header ID not found.");
-            return 0;
-        }
-        let chunk_size = get_u32(buffer, index, endianness) as usize;
-        index += datalen + chunk_size;
-    }
-    0
 }
 
-#[inline]
-fn get_u32(buffer: &[u8], start: usize, endianness: Endianness) -> u32 {
-    if buffer.len() >= (start + 4) {
-        return match endianness {
-            Endianness::Big => {
-                ((buffer[start + 3] as u32) << 24)
-                    | ((buffer[start + 2] as u32) << 16)
-                    | ((buffer[start + 1] as u32) << 8)
-                    | buffer[start] as u32
+/// Interleave, quantize and append all channels to `buffer`.
+fn encode_samples(
+    buffer: &mut Vec<u8>,
+    channels: &[Vec<f32>],
+    encoding: SampleEncoding,
+    endianness: Endianness,
+) {
+    fn interleave<const N: usize>(
+        buffer: &mut Vec<u8>,
+        channels: &[Vec<f32>],
+        endianness: Endianness,
+        encode: impl Fn(f32) -> [u8; N],
+    ) {
+        let num_samples = channels.first().map_or(0, Vec::len);
+        for index in 0..num_samples {
+            for channel in channels {
+                let mut bytes = encode(channel.get(index).copied().unwrap_or(0.0));
+                if endianness == Endianness::Big {
+                    bytes.reverse();
+                }
+                buffer.extend_from_slice(&bytes);
             }
-            Endianness::Little => {
-                ((buffer[start] as u32) << 24)
-                    | ((buffer[start + 1] as u32) << 16)
-                    | ((buffer[start + 2] as u32) << 8)
-                    | buffer[start + 3] as u32
-            }
+        }
+    }
+
+    // `f64` represents every quantized value exactly, `f32` does not.
+    let quantize = |sample: f32, max: f64| (sample.clamp(-1.0, 1.0) as f64 * max).round() as i32;
+
+    match encoding {
+        SampleEncoding::Unsigned8 => interleave(buffer, channels, endianness, |sample| {
+            [(quantize(sample, i8::MAX as f64) + 128) as u8]
+        }),
+        SampleEncoding::Signed8 => interleave(buffer, channels, endianness, |sample| {
+            (quantize(sample, i8::MAX as f64) as i8).to_le_bytes()
+        }),
+        SampleEncoding::Signed16 => interleave(buffer, channels, endianness, |sample| {
+            (quantize(sample, i16::MAX as f64) as i16).to_le_bytes()
+        }),
+        SampleEncoding::Signed24 => interleave(buffer, channels, endianness, |sample| {
+            let [a, b, c, _] = quantize(sample, I24_MAX).to_le_bytes();
+            [a, b, c]
+        }),
+        SampleEncoding::Signed32 => interleave(buffer, channels, endianness, |sample| {
+            quantize(sample, i32::MAX as f64).to_le_bytes()
+        }),
+        SampleEncoding::Float32 => interleave(buffer, channels, endianness, f32::to_le_bytes),
+        SampleEncoding::Float64 | SampleEncoding::ALaw | SampleEncoding::MuLaw => {
+            unreachable!("this encoding is only read, never written")
+        }
+    }
+}
+
+/// Expand one ITU-T G.711 A-law byte.
+fn decode_alaw(byte: u8) -> f32 {
+    let byte = byte ^ 0x55;
+    let exponent = (byte >> 4) & 0x07;
+    let mantissa = ((byte & 0x0F) as i32) << 4;
+    let magnitude = match exponent {
+        0 => mantissa + 8,
+        _ => (mantissa + 0x108) << (exponent - 1),
+    };
+    let sample = magnitude as f32 / 32768.0;
+    if byte & 0x80 == 0 { -sample } else { sample }
+}
+
+/// Expand one ITU-T G.711 mu-law byte.
+fn decode_mulaw(byte: u8) -> f32 {
+    let byte = !byte;
+    let exponent = (byte >> 4) & 0x07;
+    let mantissa = (byte & 0x0F) as i32;
+    let magnitude = (((mantissa << 3) + 0x84) << exponent) - 0x84;
+    let sample = magnitude as f32 / 32768.0;
+    if byte & 0x80 == 0 { sample } else { -sample }
+}
+
+/// Read an 80-bit IEEE 754 extended precision number, rounded to an integer.
+fn read_extended(bytes: [u8; 10]) -> usize {
+    let exponent = (u16::from_be_bytes([bytes[0], bytes[1]]) & 0x7FFF) as i32 - 16383;
+    let mantissa = u64::from_be_bytes(bytes[2..].try_into().unwrap());
+    (mantissa as f64 * 2f64.powi(exponent - 63)).round() as usize
+}
+
+/// Convert an integer to an 80-bit IEEE 754 extended precision number.
+fn write_extended(value: usize) -> [u8; 10] {
+    let mut bytes = [0; 10];
+    if value > 0 {
+        let value = value as u64;
+        let shift = value.leading_zeros();
+        bytes[..2].copy_from_slice(&((16383 + 63 - shift) as u16).to_be_bytes());
+        bytes[2..].copy_from_slice(&(value << shift).to_be_bytes());
+    }
+    bytes
+}
+
+// ==========================================
+// Chunk Helper Functions
+// ==========================================
+
+type Chunk<'a> = ([u8; 4], &'a [u8]);
+
+/// List every chunk (ID and contents) of a RIFF or IFF file.
+///
+/// Stops at a chunk whose size runs past the end of the file. The exception is
+/// a `data` chunk of unknown length (0 or `u32::MAX`), as left behind by
+/// programs that stream their output: it is taken to fill the rest of the file.
+fn read_chunks(data: &[u8], endianness: Endianness) -> Vec<Chunk<'_>> {
+    let mut chunks = Vec::new();
+    let mut rest = data.get(12..).unwrap_or_default();
+    while rest.len() >= 8 {
+        let id = [rest[0], rest[1], rest[2], rest[3]];
+        let size = get_u32(rest, 4, endianness);
+        rest = &rest[8..];
+        let mut size = size as usize;
+        let is_streamed = size == u32::MAX as usize || (size == 0 && !starts_with_chunk(rest));
+        if &id == b"data" && is_streamed {
+            size = rest.len();
+        }
+        let Some(contents) = rest.get(..size) else {
+            break;
         };
+        chunks.push((id, contents));
+        // Chunks are padded to an even length.
+        rest = rest.get(size + size % 2..).unwrap_or_default();
     }
-    eprintln!("ERROR: Insufficient buffer length.");
-    0
+    chunks
 }
 
-#[inline]
-fn set_u32(buffer: &mut Vec<u8>, data: u32, endianness: Endianness) {
-    let mut bytes = [0; 4];
-
-    match endianness {
-        Endianness::Big => {
-            bytes[0] = ((data >> 24) & 0xFF) as u8;
-            bytes[1] = ((data >> 16) & 0xFF) as u8;
-            bytes[2] = ((data >> 8) & 0xFF) as u8;
-            bytes[3] = (data & 0xFF) as u8;
-        }
-        Endianness::Little => {
-            bytes[3] = ((data >> 24) & 0xFF) as u8;
-            bytes[2] = ((data >> 16) & 0xFF) as u8;
-            bytes[1] = ((data >> 8) & 0xFF) as u8;
-            bytes[0] = (data & 0xFF) as u8;
-        }
-    }
-    buffer.extend_from_slice(&bytes);
+/// Whether `data` is empty or begins with something shaped like a chunk header.
+fn starts_with_chunk(data: &[u8]) -> bool {
+    data.len() < 8 || data[..4].iter().all(|byte| (b' '..=b'~').contains(byte))
 }
 
-#[inline]
-fn get_u16(buffer: &[u8], start: usize, endianness: Endianness) -> u16 {
-    if buffer.len() >= (start + 2) {
-        return match endianness {
-            Endianness::Big => ((buffer[start + 1] as u16) << 8) | buffer[start] as u16,
-            Endianness::Little => ((buffer[start] as u16) << 8) | buffer[start + 1] as u16,
-        };
-    }
-    eprintln!("ERROR: Insufficient buffer length.");
-    0
+fn find_chunk<'a>(chunks: &[Chunk<'a>], id: &[u8; 4]) -> Option<&'a [u8]> {
+    chunks
+        .iter()
+        .find(|(chunk_id, _)| chunk_id == id)
+        .map(|(_, contents)| *contents)
 }
 
-#[inline]
-fn set_u16(buffer: &mut Vec<u8>, data: u16, endianness: Endianness) {
-    let mut bytes = [0; 2];
-
-    match endianness {
-        Endianness::Big => {
-            bytes[0] = ((data >> 8) & 0xFF) as u8;
-            bytes[1] = (data & 0xFF) as u8;
-        }
-        Endianness::Little => {
-            bytes[1] = ((data >> 8) & 0xFF) as u8;
-            bytes[0] = (data & 0xFF) as u8;
-        }
+/// Append a chunk whose contents are produced by `write`, filling in its size.
+fn write_chunk(
+    buffer: &mut Vec<u8>,
+    id: &[u8; 4],
+    endianness: Endianness,
+    write: impl FnOnce(&mut Vec<u8>),
+) -> Result<(), AudioFileError> {
+    buffer.extend_from_slice(id);
+    let size_index = buffer.len();
+    set_u32(buffer, 0, endianness);
+    write(buffer);
+    patch_size(buffer, size_index, endianness)?;
+    if buffer.len() % 2 == 1 {
+        buffer.push(0);
     }
-    buffer.extend_from_slice(&bytes);
+    Ok(())
 }
 
-#[inline]
-fn get_u64(buffer: &[u8], start: usize, endianness: Endianness) -> u64 {
-    if buffer.len() >= (start + 8) {
-        return match endianness {
-            Endianness::Big => {
-                ((buffer[start + 7] as u64) << 56)
-                    | ((buffer[start + 6] as u64) << 48)
-                    | ((buffer[start + 5] as u64) << 40)
-                    | ((buffer[start + 4] as u64) << 32)
-                    | ((buffer[start + 3] as u64) << 24)
-                    | ((buffer[start + 2] as u64) << 16)
-                    | ((buffer[start + 1] as u64) << 8)
-                    | buffer[start] as u64
+/// Fill in the size field of the outer RIFF/FORM header.
+fn finish_file(buffer: &mut [u8], endianness: Endianness) -> Result<(), AudioFileError> {
+    patch_size(buffer, 4, endianness)
+}
+
+/// Store the number of bytes following the size field at `index` into it.
+fn patch_size(
+    buffer: &mut [u8],
+    index: usize,
+    endianness: Endianness,
+) -> Result<(), AudioFileError> {
+    let size = u32::try_from(buffer.len() - index - 4)
+        .map_err(|_| AudioFileError::Unsupported("WAV and AIFF files are limited to 4 GiB"))?;
+    let bytes = match endianness {
+        Endianness::Big => size.to_be_bytes(),
+        Endianness::Little => size.to_le_bytes(),
+    };
+    buffer[index..index + 4].copy_from_slice(&bytes);
+    Ok(())
+}
+
+fn read_xml_chunk(chunks: &[Chunk<'_>]) -> String {
+    find_chunk(chunks, b"iXML")
+        .and_then(|chunk| std::str::from_utf8(chunk).ok())
+        .unwrap_or_default()
+        .to_string()
+}
+
+macro_rules! byte_helpers {
+    ($type:ty, $get:ident, $set:ident) => {
+        /// Read a number at `start`, which must be in bounds.
+        #[inline]
+        fn $get(buffer: &[u8], start: usize, endianness: Endianness) -> $type {
+            let mut bytes = [0; size_of::<$type>()];
+            bytes.copy_from_slice(&buffer[start..start + size_of::<$type>()]);
+            match endianness {
+                Endianness::Big => <$type>::from_be_bytes(bytes),
+                Endianness::Little => <$type>::from_le_bytes(bytes),
             }
-            Endianness::Little => {
-                ((buffer[start] as u64) << 56)
-                    | ((buffer[start + 1] as u64) << 48)
-                    | ((buffer[start + 2] as u64) << 40)
-                    | ((buffer[start + 3] as u64) << 32)
-                    | ((buffer[start + 4] as u64) << 24)
-                    | ((buffer[start + 5] as u64) << 16)
-                    | ((buffer[start + 6] as u64) << 8)
-                    | buffer[start + 7] as u64
-            }
-        };
-    }
-    0
-}
-
-#[inline]
-fn set_u64(buffer: &mut Vec<u8>, data: u64, endianness: Endianness) {
-    let mut bytes = [0u8; 8];
-
-    match endianness {
-        Endianness::Big => {
-            bytes[0] = ((data >> 56) & 0xFF) as u8;
-            bytes[1] = ((data >> 48) & 0xFF) as u8;
-            bytes[2] = ((data >> 40) & 0xFF) as u8;
-            bytes[3] = ((data >> 32) & 0xFF) as u8;
-            bytes[4] = ((data >> 24) & 0xFF) as u8;
-            bytes[5] = ((data >> 16) & 0xFF) as u8;
-            bytes[6] = ((data >> 8) & 0xFF) as u8;
-            bytes[7] = (data & 0xFF) as u8;
         }
-        Endianness::Little => {
-            bytes[7] = ((data >> 56) & 0xFF) as u8;
-            bytes[6] = ((data >> 48) & 0xFF) as u8;
-            bytes[5] = ((data >> 40) & 0xFF) as u8;
-            bytes[4] = ((data >> 32) & 0xFF) as u8;
-            bytes[3] = ((data >> 24) & 0xFF) as u8;
-            bytes[2] = ((data >> 16) & 0xFF) as u8;
-            bytes[1] = ((data >> 8) & 0xFF) as u8;
-            bytes[0] = (data & 0xFF) as u8;
+
+        /// Append a number.
+        #[inline]
+        fn $set(buffer: &mut Vec<u8>, data: $type, endianness: Endianness) {
+            buffer.extend_from_slice(&match endianness {
+                Endianness::Big => data.to_be_bytes(),
+                Endianness::Little => data.to_le_bytes(),
+            });
         }
-    }
-    buffer.extend_from_slice(&bytes);
+    };
 }
+byte_helpers!(u16, get_u16, set_u16);
+byte_helpers!(u32, get_u32, set_u32);
+byte_helpers!(u64, get_u64, set_u64);
 
 // ==========================================
 // BWF Reading Helper Functions
 // ==========================================
 
-/// Read a fixed-length string from buffer, trimming null bytes.
-#[inline]
-fn read_fixed_string(buffer: &[u8], start: usize, len: usize) -> String {
-    if start + len > buffer.len() {
-        return String::new();
-    }
-    String::from_utf8_lossy(&buffer[start..start + len])
-        .trim_end_matches('\0')
-        .to_string()
+/// Size of the fixed part of a bext chunk (EBU Tech 3285).
+const BEXT_FIXED_SIZE: usize = 602;
+
+/// Read a fixed-length string from buffer, up to its first null byte.
+fn read_fixed_string(bytes: &[u8]) -> String {
+    let len = bytes
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..len]).into_owned()
 }
 
 /// Write a fixed-length string to buffer, padding with null bytes.
-#[inline]
 fn write_fixed_string(buffer: &mut Vec<u8>, string: &str, len: usize) {
-    let bytes = string.as_bytes();
-    let write_len = bytes.len().min(len);
-    buffer.extend_from_slice(&bytes[..write_len]);
-    // Pad with zeros
-    for _ in write_len..len {
-        buffer.push(0);
+    // Cut between characters, never inside one.
+    let mut write_len = string.len().min(len);
+    while !string.is_char_boundary(write_len) {
+        write_len -= 1;
     }
+    let end = buffer.len() + len;
+    buffer.extend_from_slice(&string.as_bytes()[..write_len]);
+    buffer.resize(end, 0);
 }
 
-/// Read BWF bext chunk from buffer.
-fn read_bext_chunk(buffer: &[u8], index: usize) -> BextChunk {
-    let _chunk_size = get_u32(buffer, index + 4, Endianness::Little) as usize;
-    let data_start = index + 8;
-
+/// Read the contents of a BWF bext chunk.
+fn read_bext_chunk(chunk: &[u8]) -> Option<BextChunk> {
+    if chunk.len() < BEXT_FIXED_SIZE {
+        return None;
+    }
     let mut bext = BextChunk::new();
 
     // Fixed-size fields according to EBU Tech 3285
-    bext.description = read_fixed_string(buffer, data_start, 256);
-    bext.originator = read_fixed_string(buffer, data_start + 256, 32);
-    bext.originator_reference = read_fixed_string(buffer, data_start + 288, 32);
-    bext.origination_date = read_fixed_string(buffer, data_start + 320, 10);
-    bext.origination_time = read_fixed_string(buffer, data_start + 330, 8);
+    bext.description = read_fixed_string(&chunk[..256]);
+    bext.originator = read_fixed_string(&chunk[256..288]);
+    bext.originator_reference = read_fixed_string(&chunk[288..320]);
+    bext.origination_date = read_fixed_string(&chunk[320..330]);
+    bext.origination_time = read_fixed_string(&chunk[330..338]);
+    bext.time_reference = get_u64(chunk, 338, Endianness::Little);
+    bext.version = get_u16(chunk, 346, Endianness::Little);
+    bext.umid.copy_from_slice(&chunk[348..412]);
 
-    // Time reference (sample count since midnight) - 8 bytes, little-endian
-    bext.time_reference = get_u64(buffer, data_start + 338, Endianness::Little);
-
-    // Version - 2 bytes
-    bext.version = get_u16(buffer, data_start + 346, Endianness::Little);
-
-    // UMID - 64 bytes
-    if data_start + 412 <= buffer.len() {
-        bext.umid
-            .copy_from_slice(&buffer[data_start + 348..data_start + 412]);
+    // Loudness values (BWF version 2)
+    if bext.version >= 2 {
+        bext.loudness_value = get_u16(chunk, 412, Endianness::Little).cast_signed();
+        bext.loudness_range = get_u16(chunk, 414, Endianness::Little).cast_signed();
+        bext.max_true_peak_level = get_u16(chunk, 416, Endianness::Little).cast_signed();
+        bext.max_momentary_loudness = get_u16(chunk, 418, Endianness::Little).cast_signed();
+        bext.max_short_term_loudness = get_u16(chunk, 420, Endianness::Little).cast_signed();
     }
 
-    // Loudness values (BWF version 2) - 10 bytes total
-    if bext.version >= 2 && data_start + 422 <= buffer.len() {
-        bext.loudness_value = get_u16(buffer, data_start + 412, Endianness::Little) as i16;
-        bext.loudness_range = get_u16(buffer, data_start + 414, Endianness::Little) as i16;
-        bext.max_true_peak_level = get_u16(buffer, data_start + 416, Endianness::Little) as i16;
-        bext.max_momentary_loudness = get_u16(buffer, data_start + 418, Endianness::Little) as i16;
-        bext.max_short_term_loudness = get_u16(buffer, data_start + 420, Endianness::Little) as i16;
-    }
-
-    // Coding history starts at offset 602 (after 180 reserved bytes)
-    let coding_history_start = data_start + 602;
-    if coding_history_start < buffer.len() {
-        let chunk_end = index + 8 + _chunk_size;
-        if chunk_end <= buffer.len() {
-            bext.coding_history = read_fixed_string(
-                buffer,
-                coding_history_start,
-                chunk_end - coding_history_start,
-            );
-        }
-    }
-
-    bext
+    // Coding history follows 180 reserved bytes
+    bext.coding_history = read_fixed_string(&chunk[BEXT_FIXED_SIZE..]);
+    Some(bext)
 }
 
-/// Read cue chunk (markers) from buffer.
-fn read_cue_chunk(buffer: &[u8], index: usize) -> Vec<Marker> {
-    let mut markers = Vec::new();
-    let data_start = index + 8;
-
-    // Number of cue points
-    let num_cue_points = get_u32(buffer, data_start, Endianness::Little) as usize;
-
-    // Each cue point is 24 bytes
-    for i in 0..num_cue_points {
-        let cue_start = data_start + 4 + i * 24;
-        if cue_start + 24 > buffer.len() {
-            break;
-        }
-
-        let id = get_u32(buffer, cue_start, Endianness::Little);
-        let position = get_u32(buffer, cue_start + 4, Endianness::Little) as u64;
-        // Bytes 8-11: data chunk ID (usually "data")
-        // Bytes 12-15: chunk start
-        // Bytes 16-19: block start
-        let sample_offset = get_u32(buffer, cue_start + 20, Endianness::Little) as u64;
-
-        markers.push(Marker {
-            id,
-            position: position + sample_offset,
-            label: String::new(),
-        });
-    }
-
-    markers
+/// Read the contents of a cue chunk (markers).
+fn read_cue_chunk(chunk: &[u8]) -> Vec<Marker> {
+    chunk
+        .get(4..) // Number of cue points, implied by the chunk size
+        .unwrap_or_default()
+        .as_chunks::<24>()
+        .0
+        .iter()
+        .map(|cue| {
+            // The sample offset is what other programs go by. Files that
+            // leave it at 0 carry the position in the second field.
+            let position = get_u32(cue, 4, Endianness::Little);
+            let sample_offset = get_u32(cue, 20, Endianness::Little);
+            Marker {
+                id: get_u32(cue, 0, Endianness::Little),
+                position: if sample_offset > 0 {
+                    sample_offset
+                } else {
+                    position
+                } as u64,
+                label: String::new(),
+            }
+        })
+        .collect()
 }
 
-/// Read marker labels from LIST/adtl chunk.
-fn read_marker_labels(buffer: &[u8], index: usize, markers: &mut [Marker]) {
-    let chunk_size = get_u32(buffer, index + 4, Endianness::Little) as usize;
-    let data_start = index + 8;
-
-    // Check if this is an "adtl" list
-    if data_start + 4 > buffer.len() {
+/// Read marker labels from the contents of a LIST chunk, if it is an adtl list.
+fn read_marker_labels(chunk: &[u8], markers: &mut [Marker]) {
+    let Some(mut rest) = chunk.strip_prefix(b"adtl") else {
         return;
-    }
-    let list_type = read_fixed_string(buffer, data_start, 4);
-    if list_type != "adtl" {
-        return;
-    }
-
-    let mut pos = data_start + 4;
-    let chunk_end = index + 8 + chunk_size;
-
-    while pos + 8 < chunk_end && pos + 8 < buffer.len() {
-        let sub_chunk_id = read_fixed_string(buffer, pos, 4);
-        let sub_chunk_size = get_u32(buffer, pos + 4, Endianness::Little) as usize;
-
-        if sub_chunk_id == "labl" || sub_chunk_id == "note" {
-            let cue_id = get_u32(buffer, pos + 8, Endianness::Little);
-            let label_len = sub_chunk_size.saturating_sub(4);
-            let label = read_fixed_string(buffer, pos + 12, label_len);
-
-            // Find and update the matching marker
+    };
+    while rest.len() >= 12 {
+        let size = get_u32(rest, 4, Endianness::Little) as usize;
+        let Some(contents) = rest[8..].get(..size) else {
+            return;
+        };
+        if &rest[..4] == b"labl" && size >= 4 {
+            let cue_id = get_u32(contents, 0, Endianness::Little);
             if let Some(marker) = markers.iter_mut().find(|m| m.id == cue_id) {
-                marker.label = label;
+                marker.label = read_fixed_string(&contents[4..]);
             }
         }
-
-        pos += 8 + sub_chunk_size;
-        // Word alignment
-        if sub_chunk_size % 2 == 1 {
-            pos += 1;
-        }
+        rest = rest.get(8 + size + size % 2..).unwrap_or_default();
     }
 }
 
-/// Read acid chunk for tempo information.
-fn read_acid_chunk(buffer: &[u8], index: usize) -> Option<TempoInfo> {
-    let data_start = index + 8;
-
+/// Read tempo information from the contents of an acid chunk.
+fn read_acid_chunk(chunk: &[u8]) -> Option<TempoInfo> {
     // acid chunk structure:
     // 4 bytes: type flags
     // 2 bytes: root note
@@ -1848,182 +1710,299 @@ fn read_acid_chunk(buffer: &[u8], index: usize) -> Option<TempoInfo> {
     // 2 bytes: meter denominator
     // 2 bytes: meter numerator
     // 4 bytes: tempo (float)
-
-    if data_start + 24 > buffer.len() {
+    if chunk.len() < 24 {
         return None;
     }
 
-    let tempo_bits = get_u32(buffer, data_start + 20, Endianness::Little);
-    let tempo = f32::from_bits(tempo_bits);
-
-    if tempo > 0.0 && tempo < 1000.0 {
-        let numerator = get_u16(buffer, data_start + 18, Endianness::Little) as u8;
-        let denominator = get_u16(buffer, data_start + 16, Endianness::Little) as u8;
-
-        Some(TempoInfo {
-            bpm: tempo,
-            time_sig_numerator: if numerator > 0 { numerator } else { 4 },
-            time_sig_denominator: if denominator > 0 { denominator } else { 4 },
-            position: 0, // acid chunk doesn't store position, default to file start
-        })
-    } else {
-        None
+    let tempo = f32::from_bits(get_u32(chunk, 20, Endianness::Little));
+    if !(tempo > 0.0 && tempo < 1000.0) {
+        return None;
     }
+    let or_four = |value: u16| if value > 0 { value as u8 } else { 4 };
+    Some(TempoInfo {
+        bpm: tempo,
+        time_sig_numerator: or_four(get_u16(chunk, 18, Endianness::Little)),
+        time_sig_denominator: or_four(get_u16(chunk, 16, Endianness::Little)),
+        position: 0, // acid chunk doesn't store position, default to file start
+    })
 }
 
 // ==========================================
 // BWF Writing Helper Functions
 // ==========================================
 
-/// Write BWF bext chunk to buffer.
+/// Write the contents of a BWF bext chunk.
 fn write_bext_chunk(buffer: &mut Vec<u8>, bext: &BextChunk) {
-    let chunk_size = 602 + bext.coding_history.len();
-
-    set_string(buffer, "bext");
-    set_u32(buffer, chunk_size as u32, Endianness::Little);
-
     // Fixed-size fields according to EBU Tech 3285
     write_fixed_string(buffer, &bext.description, 256);
     write_fixed_string(buffer, &bext.originator, 32);
     write_fixed_string(buffer, &bext.originator_reference, 32);
     write_fixed_string(buffer, &bext.origination_date, 10);
     write_fixed_string(buffer, &bext.origination_time, 8);
-
-    // Time reference (8 bytes)
     set_u64(buffer, bext.time_reference, Endianness::Little);
-
-    // Version (2 bytes)
     set_u16(buffer, bext.version, Endianness::Little);
-
-    // UMID (64 bytes)
     buffer.extend_from_slice(&bext.umid);
 
-    // Loudness values (10 bytes)
-    set_u16(buffer, bext.loudness_value as u16, Endianness::Little);
-    set_u16(buffer, bext.loudness_range as u16, Endianness::Little);
-    set_u16(buffer, bext.max_true_peak_level as u16, Endianness::Little);
-    set_u16(
-        buffer,
-        bext.max_momentary_loudness as u16,
-        Endianness::Little,
-    );
-    set_u16(
-        buffer,
-        bext.max_short_term_loudness as u16,
-        Endianness::Little,
-    );
-
-    // Reserved (180 bytes)
-    for _ in 0..180 {
-        buffer.push(0);
+    for loudness in [
+        bext.loudness_value,
+        bext.loudness_range,
+        bext.max_true_peak_level,
+        bext.max_momentary_loudness,
+        bext.max_short_term_loudness,
+    ] {
+        set_u16(buffer, loudness.cast_unsigned(), Endianness::Little);
     }
-
-    // Coding history (variable length)
-    set_string(buffer, &bext.coding_history);
+    buffer.extend_from_slice(&[0; 180]); // Reserved
+    buffer.extend_from_slice(bext.coding_history.as_bytes());
 }
 
-/// Write cue chunk (markers) to buffer.
+/// Write the contents of a cue chunk (markers).
 fn write_cue_chunk(buffer: &mut Vec<u8>, markers: &[Marker]) {
-    let chunk_size = 4 + markers.len() * 24;
-
-    set_string(buffer, "cue ");
-    set_u32(buffer, chunk_size as u32, Endianness::Little);
-
-    // Number of cue points
     set_u32(buffer, markers.len() as u32, Endianness::Little);
-
-    // Cue points (24 bytes each)
     for marker in markers {
-        set_u32(buffer, marker.id, Endianness::Little); // ID
-        set_u32(buffer, marker.position as u32, Endianness::Little); // Position
-        set_string(buffer, "data"); // Data chunk ID
+        set_u32(buffer, marker.id, Endianness::Little);
+        set_u32(buffer, marker.position as u32, Endianness::Little);
+        buffer.extend_from_slice(b"data"); // Data chunk ID
         set_u32(buffer, 0, Endianness::Little); // Chunk start
         set_u32(buffer, 0, Endianness::Little); // Block start
-        set_u32(buffer, 0, Endianness::Little); // Sample offset
+        set_u32(buffer, marker.position as u32, Endianness::Little); // Sample offset
     }
 }
 
-/// Write LIST/adtl chunk (marker labels) to buffer.
-fn write_list_adtl_chunk(buffer: &mut Vec<u8>, markers: &[Marker]) {
-    // Calculate total size
-    let mut list_size = 4; // "adtl"
-    for marker in markers {
-        if !marker.label.is_empty() {
-            let label_len = marker.label.len() + 1; // +1 for null terminator
-            let padded_len = if label_len % 2 == 1 {
-                label_len + 1
-            } else {
-                label_len
-            };
-            list_size += 8 + 4 + padded_len; // chunk header + cue id + label
-        }
-    }
-
-    if list_size <= 4 {
-        return;
-    }
-
-    set_string(buffer, "LIST");
-    set_u32(buffer, list_size as u32, Endianness::Little);
-    set_string(buffer, "adtl");
-
-    // Write label sub-chunks
-    for marker in markers {
-        if !marker.label.is_empty() {
-            let label_len = marker.label.len() + 1;
-            let padded_len = if label_len % 2 == 1 {
-                label_len + 1
-            } else {
-                label_len
-            };
-
-            set_string(buffer, "labl");
-            set_u32(buffer, (4 + padded_len) as u32, Endianness::Little);
-            set_u32(buffer, marker.id, Endianness::Little);
-            set_string(buffer, &marker.label);
-            buffer.push(0); // Null terminator
-            if label_len % 2 == 1 {
-                buffer.push(0);
-            } // Padding byte
+/// Write the contents of a LIST/adtl chunk (marker labels).
+fn write_marker_labels(buffer: &mut Vec<u8>, markers: &[Marker]) {
+    buffer.extend_from_slice(b"adtl");
+    for marker in markers.iter().filter(|marker| !marker.label.is_empty()) {
+        let label_len = marker.label.len() + 1; // +1 for null terminator
+        buffer.extend_from_slice(b"labl");
+        set_u32(buffer, (4 + label_len) as u32, Endianness::Little);
+        set_u32(buffer, marker.id, Endianness::Little);
+        buffer.extend_from_slice(marker.label.as_bytes());
+        buffer.push(0);
+        if label_len % 2 == 1 {
+            buffer.push(0);
         }
     }
 }
 
-/// Write acid chunk (tempo) to buffer.
+/// Write the contents of an acid chunk (tempo).
 fn write_acid_chunk(
     buffer: &mut Vec<u8>,
     tempo: &TempoInfo,
     num_samples: usize,
     sample_rate: usize,
 ) {
-    set_string(buffer, "acid");
-    set_u32(buffer, 24, Endianness::Little); // Chunk size
-
-    // Type flags (4 bytes) - 0x01 = one-shot, 0x02 = root note valid, etc.
+    // Type flags - 0x01 = one-shot, 0x02 = root note valid, etc.
     set_u32(buffer, 0, Endianness::Little);
+    set_u16(buffer, 60, Endianness::Little); // Root note (middle C)
+    set_u16(buffer, 0, Endianness::Little); // Unknown
+    set_u32(buffer, 0, Endianness::Little); // Unknown
 
-    // Root note (2 bytes) - MIDI note number
-    set_u16(buffer, 60, Endianness::Little); // Middle C
-
-    // Unknown (2 bytes)
-    set_u16(buffer, 0, Endianness::Little);
-
-    // Unknown (4 bytes)
-    set_u32(buffer, 0, Endianness::Little);
-
-    // Number of beats (4 bytes)
-    let duration_seconds = num_samples as f32 / sample_rate as f32;
-    let num_beats = (duration_seconds * tempo.bpm / 60.0) as u32;
+    // Number of beats
+    let duration_seconds = num_samples as f64 / sample_rate as f64;
+    let num_beats = (duration_seconds * tempo.bpm as f64 / 60.0) as u32;
     set_u32(buffer, num_beats, Endianness::Little);
 
-    // Time signature (4 bytes)
     set_u16(
         buffer,
         tempo.time_sig_denominator as u16,
         Endianness::Little,
     );
     set_u16(buffer, tempo.time_sig_numerator as u16, Endianness::Little);
-
-    // Tempo as float (4 bytes)
     set_u32(buffer, tempo.bpm.to_bits(), Endianness::Little);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_file(channels: usize, samples: usize) -> AudioFile {
+        let mut audio = AudioFile::new(channels, samples);
+        for channel in 0..channels {
+            for (index, sample) in audio.channel_mut(channel).unwrap().iter_mut().enumerate() {
+                *sample = (index as f32 * 0.05 + channel as f32).sin();
+            }
+        }
+        audio
+    }
+
+    fn assert_close(actual: &AudioFile, expected: &AudioFile, tolerance: f32) {
+        assert_eq!(actual.num_channel(), expected.num_channel());
+        assert_eq!(actual.num_sample(), expected.num_sample());
+        for (a, b) in actual.audio_buffer.iter().zip(&expected.audio_buffer) {
+            for (a, b) in a.iter().zip(b) {
+                assert!((a - b).abs() <= tolerance, "{a} vs {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_format_and_bit_depth_round_trips() {
+        for format in [FileFormat::Wav, FileFormat::Aiff] {
+            // 3 channels of 101 samples make the 8 and 24-bit data odd-sized.
+            for channels in [1, 2, 3] {
+                for bit_depth in [8, 16, 24, 32] {
+                    let mut audio = test_file(channels, 101);
+                    audio.set_bit_depth(bit_depth);
+                    audio.set_sample_rate(48_000);
+                    audio.xml_chunk = String::from("<BWFXML/>");
+
+                    let bytes = audio.to_bytes(format).unwrap();
+                    assert_eq!(bytes.len() % 2, 0);
+                    let mut loaded = AudioFile::default();
+                    loaded.try_load_bytes(&bytes).unwrap();
+
+                    assert_eq!(loaded.format(), format);
+                    assert_eq!(loaded.bit_depth(), bit_depth);
+                    assert_eq!(loaded.sample_rate(), 48_000);
+                    assert_eq!(loaded.xml_chunk, audio.xml_chunk);
+                    let step = 1.0 / (1u64 << (bit_depth.min(24) - 1)) as f32;
+                    assert_close(&loaded, &audio, step);
+
+                    // Loading and saving again must not change a single bit.
+                    assert_eq!(loaded.to_bytes(format).unwrap(), bytes);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reads_reference_pcm_bytes() {
+        // Written out by hand so a mistake shared by reader and writer shows.
+        let mut wav = b"RIFF\x2c\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+        wav.extend_from_slice(b"\x44\xac\0\0\x88\x58\x01\0\x02\0\x10\0data\x08\0\0\0");
+        wav.extend_from_slice(&[0, 0, 0xFF, 0x7F, 0x01, 0x80, 0x00, 0x40]);
+        let mut audio = AudioFile::default();
+        audio.try_load_bytes(&wav).unwrap();
+        assert_eq!(audio.sample_rate(), 44_100);
+        assert_eq!(audio.channel(0).unwrap()[..3], [0.0, 1.0, -1.0]);
+        assert!((audio.get_sample(0, 3).unwrap() - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn eight_bit_wav_is_unsigned() {
+        let mut audio = AudioFile::new(1, 3);
+        audio.set_bit_depth(8);
+        audio.set_sample(0, 1, 1.0);
+        audio.set_sample(0, 2, -1.0);
+        let wav = audio.to_bytes(FileFormat::Wav).unwrap();
+        assert_eq!(wav[44..47], [128, 255, 1]);
+        let aiff = audio.to_bytes(FileFormat::Aiff).unwrap();
+        assert_eq!(aiff[54..57], [0, 127, 129]);
+    }
+
+    #[test]
+    fn float_wav_keeps_samples_above_full_scale() {
+        let mut audio = AudioFile::new(1, 2);
+        audio.set_bit_depth(32);
+        audio.set_float(true);
+        audio.set_sample(0, 0, 1.5);
+        audio.set_sample(0, 1, 1e-9);
+        let mut loaded = AudioFile::default();
+        loaded
+            .try_load_bytes(&audio.to_bytes(FileFormat::Wav).unwrap())
+            .unwrap();
+        assert!(loaded.is_float());
+        assert_eq!(loaded.channel(0), audio.channel(0));
+    }
+
+    #[test]
+    fn aiff_sample_rates_use_extended_precision() {
+        assert_eq!(
+            write_extended(44_100),
+            [0x40, 0x0E, 0xAC, 0x44, 0, 0, 0, 0, 0, 0]
+        );
+        for rate in [1, 8_000, 11_025, 44_100, 48_000, 96_000, 192_000, 5_644_800] {
+            assert_eq!(read_extended(write_extended(rate)), rate);
+        }
+    }
+
+    #[test]
+    fn g711_decodes_reference_values() {
+        assert_eq!(decode_mulaw(0xFF), 0.0);
+        assert_eq!(decode_mulaw(0x80), 32_124.0 / 32_768.0);
+        assert_eq!(decode_mulaw(0x00), -32_124.0 / 32_768.0);
+        assert_eq!(decode_alaw(0xD5), 8.0 / 32_768.0);
+        assert_eq!(decode_alaw(0xAA), 32_256.0 / 32_768.0);
+        assert_eq!(decode_alaw(0x2A), -32_256.0 / 32_768.0);
+    }
+
+    #[test]
+    fn bwf_metadata_round_trips() {
+        let mut audio = test_file(2, 64);
+        let mut bext = BextChunk::with_description("Description", "Originator");
+        bext.set_datetime("2026-01-02", "03:04:05");
+        bext.time_reference = 0x1_2345_6789;
+        bext.loudness_value = -2300;
+        bext.coding_history = String::from("A=PCM"); // Odd length needs padding
+        audio.add_marker(Marker::new(10, "Verse"));
+        audio.add_marker(Marker::new(20, "Hook"));
+        audio.add_marker(Marker::new(0, ""));
+        audio.set_tempo_with_time_sig(93.5, 6, 8);
+
+        let mut loaded = AudioFile::default();
+        loaded
+            .try_load_bytes(&audio.encode_wav(Some(&bext)).unwrap())
+            .unwrap();
+        let read = loaded.bext().unwrap();
+        assert_eq!(read.description, "Description");
+        assert_eq!(read.originator, "Originator");
+        assert_eq!(read.origination_date, "2026-01-02");
+        assert_eq!(read.origination_time, "03:04:05");
+        assert_eq!(read.time_reference, bext.time_reference);
+        assert_eq!(read.loudness_value, -2300);
+        assert_eq!(read.coding_history, "A=PCM");
+        let markers: Vec<_> = loaded
+            .markers()
+            .iter()
+            .map(|m| (m.position, m.label.as_str()))
+            .collect();
+        assert_eq!(markers, [(0, ""), (10, "Verse"), (20, "Hook")]);
+        let tempo = loaded.tempo().unwrap();
+        assert_eq!(tempo.bpm, 93.5);
+        assert_eq!(
+            (tempo.time_sig_numerator, tempo.time_sig_denominator),
+            (6, 8)
+        );
+    }
+
+    #[test]
+    fn damaged_files_are_errors_and_keep_the_audio() {
+        let audio = test_file(2, 50);
+        for format in [FileFormat::Wav, FileFormat::Aiff] {
+            let bytes = audio.to_bytes(format).unwrap();
+            let mut target = audio.clone();
+            for len in 0..bytes.len() {
+                assert!(target.try_load_bytes(&bytes[..len]).is_err(), "{len} bytes");
+                assert_eq!(target.format(), FileFormat::None);
+                assert_eq!(target.num_sample(), 50);
+            }
+        }
+    }
+
+    #[test]
+    fn streamed_wav_reads_to_the_end_of_the_file() {
+        let audio = test_file(1, 50);
+        let mut bytes = audio.to_bytes(FileFormat::Wav).unwrap();
+        bytes[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut loaded = AudioFile::default();
+        loaded.try_load_bytes(&bytes).unwrap();
+        assert_eq!(loaded.num_sample(), 50);
+    }
+
+    #[test]
+    fn unsupported_bit_depth_is_an_error() {
+        let mut audio = test_file(1, 4);
+        audio.set_bit_depth(12);
+        assert!(audio.to_bytes(FileFormat::Wav).is_err());
+        assert!(audio.to_bytes(FileFormat::Aiff).is_err());
+    }
+
+    #[test]
+    fn dates_are_converted_from_days() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(11_016), (2000, 2, 29));
+        assert_eq!(civil_from_days(11_017), (2000, 3, 1));
+        assert_eq!(civil_from_days(20_453), (2025, 12, 31));
+    }
 }

@@ -2,6 +2,43 @@ use no_denormals::*;
 
 use crate::dsp::{db_to_ratio, ratio_to_db};
 
+/// Per-sample decay factor of a one-pole envelope with the given time constant
+/// in milliseconds. Zero or less means an instant response.
+fn time_coefficient(time: f32, sample_rate: f32) -> f32 {
+    if time <= 0.0 {
+        0.0
+    } else {
+        (-1.0 / (time * 0.001 * sample_rate)).exp()
+    }
+}
+
+/// Grow (never shrink) a scratch buffer to hold a whole block.
+fn reserve_block(scratch: &mut Vec<f32>, block_size: usize) {
+    if scratch.len() < block_size {
+        scratch.resize(block_size, 0.0);
+    }
+}
+
+/// Process a block: run the (inherently sequential) envelope follower `gain`
+/// over it first, then apply all gains in one vectorized pass.
+fn apply_gain(
+    scratch: &mut Vec<f32>,
+    input: &[f32],
+    output: &mut [f32],
+    mut gain: impl FnMut(f32) -> f32,
+) {
+    let len = input.len().min(output.len());
+    reserve_block(scratch, len);
+    unsafe {
+        no_denormals(|| {
+            for (slot, &x) in scratch.iter_mut().zip(&input[..len]) {
+                *slot = gain(x);
+            }
+            crate::simd::mul_elementwise(&mut output[..len], &input[..len], &scratch[..len]);
+        });
+    }
+}
+
 /// Dynamic range compressor with soft knee and envelope detection.
 ///
 /// Reduces the dynamic range of audio by attenuating signals above a threshold.
@@ -65,15 +102,13 @@ impl Compression {
     /// with that size. Call this from `prepare_to_play` when wrapping this
     /// in a `Processor`.
     pub fn set_block_size(&mut self, block_size: usize) {
-        if self.gain_scratch.len() < block_size {
-            self.gain_scratch.resize(block_size, 0.0);
-        }
+        reserve_block(&mut self.gain_scratch, block_size);
     }
 
     /// Update attack/release coefficients when parameters or sample rate change.
     pub fn update_coefficients(&mut self, sample_rate: f32) {
-        self.attack_coeff = (-1.0 / (self.attack * 0.001 * sample_rate)).exp();
-        self.release_coeff = (-1.0 / (self.release * 0.001 * sample_rate)).exp();
+        self.attack_coeff = time_coefficient(self.attack, sample_rate);
+        self.release_coeff = time_coefficient(self.release, sample_rate);
     }
 
     /// Compute gain reduction in dB for a given input level in dB.
@@ -104,48 +139,61 @@ impl Compression {
         }
     }
 
+    /// Level below which there is no gain reduction, as a linear amplitude.
+    #[inline]
+    fn floor(&self) -> f32 {
+        db_to_ratio(self.threshold - self.knee.max(0.0) * 0.5)
+    }
+
+    /// Advance the envelope by one sample and return the gain (without makeup).
+    #[inline]
+    fn next_gain(&mut self, input: f32, floor: f32) -> f32 {
+        // Compute target gain reduction. Most samples of typical material are
+        // below the threshold, where the logarithm isn't needed.
+        let input_abs = input.abs();
+        let target_gr = if input_abs > floor {
+            self.compute_gain(ratio_to_db(input_abs))
+        } else {
+            0.0
+        };
+
+        // Envelope follower (attack/release)
+        let coeff = if target_gr < self.envelope {
+            self.attack_coeff
+        } else {
+            self.release_coeff
+        };
+        self.envelope = target_gr + coeff * (self.envelope - target_gr);
+
+        db_to_ratio(self.envelope)
+    }
+
+    /// Current gain reduction in dB (0 or negative), for metering.
+    pub fn gain_reduction(&self) -> f32 {
+        self.envelope
+    }
+
+    /// Reset the envelope to no gain reduction.
+    pub fn reset(&mut self) {
+        self.envelope = 0.0;
+    }
+
+    /// Process a single sample.
+    #[inline]
+    pub fn process(&mut self, input: f32) -> f32 {
+        let floor = self.floor();
+        input * self.next_gain(input, floor) * db_to_ratio(self.makeup)
+    }
+
     /// Process a buffer of samples.
-    ///
-    /// Runs the (inherently sequential) attack/release envelope follower
-    /// first into a scratch gain buffer, then applies the gain to the whole
-    /// block in one vectorized pass (SIMD-accelerated with the `simd` feature).
     pub fn run(&mut self, input: &[f32], output: &mut [f32]) {
-        let len = input.len().min(output.len());
-        let makeup_linear = db_to_ratio(self.makeup);
-
-        self.set_block_size(len);
-
-        unsafe {
-            no_denormals(|| {
-                for (index, &x) in input[..len].iter().enumerate() {
-                    let input_abs = x.abs();
-                    let input_db = if input_abs > 1e-10 {
-                        20.0 * input_abs.log10()
-                    } else {
-                        -200.0
-                    };
-
-                    // Compute target gain reduction
-                    let target_gr = self.compute_gain(input_db);
-
-                    // Envelope follower (attack/release)
-                    let coeff = if target_gr < self.envelope {
-                        self.attack_coeff
-                    } else {
-                        self.release_coeff
-                    };
-                    self.envelope = target_gr + coeff * (self.envelope - target_gr);
-
-                    self.gain_scratch[index] = db_to_ratio(self.envelope) * makeup_linear;
-                }
-
-                crate::simd::mul_elementwise(
-                    &mut output[..len],
-                    &input[..len],
-                    &self.gain_scratch[..len],
-                );
-            });
-        }
+        let makeup = db_to_ratio(self.makeup);
+        let floor = self.floor();
+        let mut scratch = std::mem::take(&mut self.gain_scratch);
+        apply_gain(&mut scratch, input, output, |x| {
+            self.next_gain(x, floor) * makeup
+        });
+        self.gain_scratch = scratch;
     }
 }
 
@@ -195,7 +243,7 @@ impl Limit {
 
     /// Update release coefficient when parameters or sample rate change.
     pub fn update_coefficients(&mut self, sample_rate: f32) {
-        self.release_coeff = (-1.0 / (self.release * 0.001 * sample_rate)).exp();
+        self.release_coeff = time_coefficient(self.release, sample_rate);
     }
 
     /// Pre-allocate the internal gain envelope scratch buffer for a given
@@ -203,23 +251,16 @@ impl Limit {
     /// with that size. Call this from `prepare_to_play` when wrapping this
     /// in a `Processor`.
     pub fn set_block_size(&mut self, block_size: usize) {
-        if self.gain_scratch.len() < block_size {
-            self.gain_scratch.resize(block_size, 0.0);
-        }
+        reserve_block(&mut self.gain_scratch, block_size);
     }
 
-    /// Process a single sample.
+    /// Advance the envelope by one (already amplified) sample and return the gain.
     #[inline]
-    pub fn process(&mut self, input: f32) -> f32 {
-        let gain_linear = db_to_ratio(self.gain);
-        let ceiling_linear = db_to_ratio(self.ceiling);
-
-        let amplified = input * gain_linear;
-        let abs_sample = amplified.abs();
-
+    fn next_gain(&mut self, amplified: f32, ceiling: f32) -> f32 {
         // Compute required gain reduction
-        let target = if abs_sample > ceiling_linear {
-            ceiling_linear / abs_sample
+        let level = amplified.abs();
+        let target = if level > ceiling {
+            ceiling / level
         } else {
             1.0
         };
@@ -230,51 +271,35 @@ impl Limit {
         } else {
             self.envelope = target + self.release_coeff * (self.envelope - target);
         }
+        self.envelope
+    }
 
-        amplified * self.envelope
+    /// Current gain reduction in dB (0 or negative), for metering.
+    pub fn gain_reduction(&self) -> f32 {
+        ratio_to_db(self.envelope)
+    }
+
+    /// Reset the envelope to unity gain.
+    pub fn reset(&mut self) {
+        self.envelope = 1.0;
+    }
+
+    /// Process a single sample.
+    #[inline]
+    pub fn process(&mut self, input: f32) -> f32 {
+        let amplified = input * db_to_ratio(self.gain);
+        amplified * self.next_gain(amplified, db_to_ratio(self.ceiling))
     }
 
     /// Process a buffer of samples.
-    ///
-    /// Runs the (inherently sequential) instant-attack/smooth-release
-    /// envelope follower first into a scratch gain buffer, then applies the
-    /// gain to the whole block in one vectorized pass (SIMD-accelerated
-    /// with the `simd` feature).
     pub fn run(&mut self, input: &[f32], output: &mut [f32]) {
-        let len = input.len().min(output.len());
-        let gain_linear = db_to_ratio(self.gain);
-        let ceiling_linear = db_to_ratio(self.ceiling);
-
-        self.set_block_size(len);
-
-        unsafe {
-            no_denormals(|| {
-                for (index, &x) in input[..len].iter().enumerate() {
-                    let amplified = x * gain_linear;
-                    let abs_sample = amplified.abs();
-
-                    let target = if abs_sample > ceiling_linear {
-                        ceiling_linear / abs_sample
-                    } else {
-                        1.0
-                    };
-
-                    if target < self.envelope {
-                        self.envelope = target;
-                    } else {
-                        self.envelope = target + self.release_coeff * (self.envelope - target);
-                    }
-
-                    self.gain_scratch[index] = gain_linear * self.envelope;
-                }
-
-                crate::simd::mul_elementwise(
-                    &mut output[..len],
-                    &input[..len],
-                    &self.gain_scratch[..len],
-                );
-            });
-        }
+        let gain = db_to_ratio(self.gain);
+        let ceiling = db_to_ratio(self.ceiling);
+        let mut scratch = std::mem::take(&mut self.gain_scratch);
+        apply_gain(&mut scratch, input, output, |x| {
+            gain * self.next_gain(x * gain, ceiling)
+        });
+        self.gain_scratch = scratch;
     }
 }
 
@@ -337,100 +362,61 @@ impl Gate {
     /// Update attack/release coefficients when parameters or sample rate change.
     pub fn update_coefficients(&mut self, sample_rate: f32) {
         self.sample_rate = sample_rate;
-        self.attack_coeff = (-1.0 / (self.attack.max(0.001) * 0.001 * sample_rate)).exp();
-        self.release_coeff = (-1.0 / (self.release.max(0.001) * 0.001 * sample_rate)).exp();
+        self.attack_coeff = time_coefficient(self.attack, sample_rate);
+        self.release_coeff = time_coefficient(self.release, sample_rate);
     }
 
     /// Pre-allocate the internal gain envelope scratch buffer for a given
     /// block size, avoiding any allocation the first time `run()` is called
     /// with that size.
     pub fn set_block_size(&mut self, block_size: usize) {
-        if self.gain_scratch.len() < block_size {
-            self.gain_scratch.resize(block_size, 0.0);
-        }
+        reserve_block(&mut self.gain_scratch, block_size);
+    }
+
+    /// Advance the envelope by one sample and return the gain. Both arguments
+    /// are linear amplitudes.
+    #[inline]
+    fn next_gain(&mut self, input: f32, threshold: f32, range: f32) -> f32 {
+        let target = if input.abs() >= threshold {
+            self.hold_remaining_samples = (self.hold * 0.001 * self.sample_rate) as usize;
+            1.0
+        } else if self.hold_remaining_samples > 0 {
+            self.hold_remaining_samples -= 1;
+            1.0
+        } else {
+            range
+        };
+
+        let coeff = if target > self.envelope {
+            self.attack_coeff
+        } else {
+            self.release_coeff
+        };
+        self.envelope = target + coeff * (self.envelope - target);
+        self.envelope
+    }
+
+    /// Reset to a closed gate.
+    pub fn reset(&mut self) {
+        self.envelope = 0.0;
+        self.hold_remaining_samples = 0;
     }
 
     /// Process a single sample.
     #[inline]
     pub fn process(&mut self, input: f32) -> f32 {
-        let input_abs = input.abs();
-        let input_db = if input_abs > 1e-10 {
-            ratio_to_db(input_abs)
-        } else {
-            -200.0
-        };
-
-        let target_db = if input_db >= self.threshold {
-            self.hold_remaining_samples = (self.hold * 0.001 * self.sample_rate) as usize;
-            0.0
-        } else if self.hold_remaining_samples > 0 {
-            self.hold_remaining_samples -= 1;
-            0.0
-        } else {
-            self.range
-        };
-
-        let target_linear = db_to_ratio(target_db);
-        let coeff = if target_linear > self.envelope {
-            self.attack_coeff
-        } else {
-            self.release_coeff
-        };
-        self.envelope = target_linear + coeff * (self.envelope - target_linear);
-
-        input * self.envelope
+        input * self.next_gain(input, db_to_ratio(self.threshold), db_to_ratio(self.range))
     }
 
     /// Process a buffer of samples.
-    ///
-    /// Runs the (inherently sequential) attack/hold/release envelope
-    /// follower first into a scratch gain buffer, then applies the gain to
-    /// the whole block in one vectorized pass (SIMD-accelerated with the
-    /// `simd` feature).
     pub fn run(&mut self, input: &[f32], output: &mut [f32]) {
-        let len = input.len().min(output.len());
-
-        self.set_block_size(len);
-
-        unsafe {
-            no_denormals(|| {
-                for (index, &x) in input[..len].iter().enumerate() {
-                    let input_abs = x.abs();
-                    let input_db = if input_abs > 1e-10 {
-                        ratio_to_db(input_abs)
-                    } else {
-                        -200.0
-                    };
-
-                    let target_db = if input_db >= self.threshold {
-                        self.hold_remaining_samples =
-                            (self.hold * 0.001 * self.sample_rate) as usize;
-                        0.0
-                    } else if self.hold_remaining_samples > 0 {
-                        self.hold_remaining_samples -= 1;
-                        0.0
-                    } else {
-                        self.range
-                    };
-
-                    let target_linear = db_to_ratio(target_db);
-                    let coeff = if target_linear > self.envelope {
-                        self.attack_coeff
-                    } else {
-                        self.release_coeff
-                    };
-                    self.envelope = target_linear + coeff * (self.envelope - target_linear);
-
-                    self.gain_scratch[index] = self.envelope;
-                }
-
-                crate::simd::mul_elementwise(
-                    &mut output[..len],
-                    &input[..len],
-                    &self.gain_scratch[..len],
-                );
-            });
-        }
+        let threshold = db_to_ratio(self.threshold);
+        let range = db_to_ratio(self.range);
+        let mut scratch = std::mem::take(&mut self.gain_scratch);
+        apply_gain(&mut scratch, input, output, |x| {
+            self.next_gain(x, threshold, range)
+        });
+        self.gain_scratch = scratch;
     }
 }
 
@@ -473,6 +459,67 @@ mod tests {
         assert!(
             gain_db < -50.0,
             "gate should be mostly closed for a quiet signal, got {gain_db} dB"
+        );
+    }
+
+    fn test_signal() -> Vec<f32> {
+        (0..2_000)
+            .map(|i| (i as f32 * 0.05).sin() * (i as f32 * 0.002).sin())
+            .collect()
+    }
+
+    /// Process the same signal by sample and by block, after dirtying and
+    /// resetting the state; all three outputs must match.
+    macro_rules! assert_consistent {
+        ($processor:expr) => {
+            let mut processor = $processor;
+            let input = test_signal();
+            let by_sample: Vec<f32> = input.iter().map(|&x| processor.process(x)).collect();
+            processor.reset();
+            let mut by_block = vec![0.0; input.len()];
+            for (input, output) in input.chunks(64).zip(by_block.chunks_mut(64)) {
+                processor.run(input, output);
+            }
+            for (a, b) in by_sample.iter().zip(&by_block) {
+                assert!((a - b).abs() < 1e-5, "{a} vs {b}");
+            }
+        };
+    }
+
+    #[test]
+    fn process_and_run_agree() {
+        let mut compression = Compression::new(44_100.0);
+        compression.knee = 6.0;
+        compression.makeup = 3.0;
+        assert_consistent!(compression);
+        let mut limit = Limit::new(44_100.0);
+        limit.gain = 6.0;
+        assert_consistent!(limit);
+        assert_consistent!(Gate::new(44_100.0));
+    }
+
+    #[test]
+    fn compression_settles_at_the_ratio() {
+        let mut compression = Compression::new(44_100.0);
+        let mut last = 0.0;
+        for _ in 0..44_100 {
+            last = compression.process(1.0);
+        }
+        // 20 dB over the threshold, at 4:1, leaves 5 dB: 15 dB of reduction.
+        assert!((ratio_to_db(last) + 15.0).abs() < 0.01);
+        assert!((compression.gain_reduction() + 15.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn limit_never_exceeds_the_ceiling() {
+        let mut limit = Limit::new(44_100.0);
+        limit.gain = 12.0;
+        limit.ceiling = -3.0;
+        let ceiling = db_to_ratio(-3.0) + 1e-6;
+        assert!(
+            test_signal()
+                .iter()
+                .all(|&x| limit.process(x).abs() <= ceiling)
         );
     }
 }

@@ -30,7 +30,8 @@
 //! for x in [1.0, 2.0, 3.0] {
 //!     history.push(x);
 //! }
-//! assert_eq!(&*history, &[0.0, 1.0, 2.0, 3.0]);
+//! // Filled from the front; once full, each push drops the oldest sample.
+//! assert_eq!(&*history, &[1.0, 2.0, 3.0, 0.0]);
 //! ```
 //!
 //! ## Example: Delay Line with CircularBuffer
@@ -83,6 +84,11 @@ impl<T: Clone + Default> Buffer<T> {
     /// Resize the buffer, resetting all elements to their default value.
     pub fn resize(&mut self, len: usize) {
         self.data = vec![T::default(); len].into_boxed_slice();
+    }
+
+    /// Set all elements to their default value, keeping the length.
+    pub fn clear(&mut self) {
+        self.data.fill(T::default());
     }
 
     /// Get the length of the buffer.
@@ -166,6 +172,12 @@ impl<T: Copy + Default> PushBuffer<T> {
     /// Resize the buffer, clearing all data and resetting the write index.
     pub fn resize(&mut self, len: usize) {
         self.buffer = vec![T::default(); len].into_boxed_slice();
+        self.index = 0;
+    }
+
+    /// Clear the buffer to default values and reset the write index.
+    pub fn clear(&mut self) {
+        self.buffer.fill(T::default());
         self.index = 0;
     }
 
@@ -442,6 +454,18 @@ mod tests {
         assert_eq!(&*history, &[1.0, 2.0, 3.0, 0.0]);
         history.push(4.0);
         assert_eq!(&*history, &[1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn test_clear() {
+        let mut buffer = Buffer::from_slice(&[1.0f32, 2.0]);
+        buffer.clear();
+        assert_eq!(&*buffer, &[0.0, 0.0]);
+
+        let mut history = PushBuffer::<f32>::new(2);
+        history.push(1.0);
+        history.clear();
+        assert_eq!((&*history, history.get_index()), (&[0.0, 0.0][..], 0));
     }
 
     #[test]

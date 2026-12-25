@@ -9,11 +9,8 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, AtomicU32, Ordering},
-};
 
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::HANDLE;
@@ -26,8 +23,8 @@ use windows::Win32::System::Variant::VT_LPWSTR;
 use windows::core::PCWSTR;
 
 use super::{
-    AudioCallback, Backend, DeviceInfo, MKAudioError, MKAudioResult, SampleFormat, StreamOptions,
-    StreamParameters, StreamState, StreamStatus, invoke_callback,
+    AudioCallback, Backend, DeviceInfo, MKAudioError, MKAudioResult, SampleFormat, SharedStream,
+    StreamOptions, StreamParameters, StreamState, StreamStatus,
 };
 
 fn check<T>(result: windows::core::Result<T>, what: &str) -> MKAudioResult<T> {
@@ -139,6 +136,19 @@ fn enumerate_all(enumerator: &IMMDeviceEnumerator) -> Vec<EnumeratedDevice> {
     devices
 }
 
+fn create_enumerator() -> windows::core::Result<IMMDeviceEnumerator> {
+    unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+}
+
+/// Key of the system's default device for playback or recording.
+fn default_device(enumerator: &IMMDeviceEnumerator, flow: EDataFlow) -> Option<usize> {
+    unsafe {
+        let device = enumerator.GetDefaultAudioEndpoint(flow, eConsole).ok()?;
+        let id = device.GetId().ok()?.to_string().ok()?;
+        Some(device_key(&id))
+    }
+}
+
 fn find_device(
     enumerator: &IMMDeviceEnumerator,
     key: usize,
@@ -165,6 +175,7 @@ fn find_device(
 
 fn make_waveformat(sample_rate: usize, channels: usize) -> WAVEFORMATEXTENSIBLE {
     let bytes_per_frame = (channels * std::mem::size_of::<f32>()) as u16;
+    let bits_per_sample = 8 * std::mem::size_of::<f32>() as u16;
     WAVEFORMATEXTENSIBLE {
         Format: WAVEFORMATEX {
             wFormatTag: 0xFFFE, // WAVE_FORMAT_EXTENSIBLE
@@ -172,111 +183,84 @@ fn make_waveformat(sample_rate: usize, channels: usize) -> WAVEFORMATEXTENSIBLE 
             nSamplesPerSec: sample_rate as u32,
             nAvgBytesPerSec: (sample_rate * channels * std::mem::size_of::<f32>()) as u32,
             nBlockAlign: bytes_per_frame,
-            wBitsPerSample: 64,
+            wBitsPerSample: bits_per_sample,
             cbSize: 22,
         },
         Samples: WAVEFORMATEXTENSIBLE_0 {
-            wValidBitsPerSample: 64,
+            wValidBitsPerSample: bits_per_sample,
         },
         dwChannelMask: 0,
         SubFormat: KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
     }
 }
 
-struct RenderResources {
+/// An initialized shared-mode client and the event it signals for every buffer.
+struct Stream {
     client: IAudioClient,
-    render: IAudioRenderClient,
     event: HANDLE,
-    buffer_frames: u32,
     channels: usize,
+}
+
+impl Stream {
+    fn open(
+        device: &IMMDevice,
+        sample_rate: usize,
+        buffer_frames: usize,
+        channels: usize,
+    ) -> windows::core::Result<Self> {
+        unsafe {
+            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+            let format = make_waveformat(sample_rate, channels);
+            let hns_duration = (buffer_frames as i64 * 10_000_000) / sample_rate as i64;
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                hns_duration,
+                0,
+                &format.Format,
+                None,
+            )?;
+
+            // Owned by `stream` from here on, so it is closed on any error.
+            let event = CreateEventW(None, false, false, PCWSTR::null())?;
+            let stream = Self {
+                client,
+                event,
+                channels,
+            };
+            stream.client.SetEventHandle(event)?;
+            Ok(stream)
+        }
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.event);
+        }
+    }
+}
+
+struct RenderResources {
+    render: IAudioRenderClient,
+    buffer_frames: u32,
+    stream: Stream,
 }
 struct CaptureResources {
-    client: IAudioClient,
     capture: IAudioCaptureClient,
-    event: HANDLE,
-    channels: usize,
+    stream: Stream,
 }
 
-impl Drop for RenderResources {
+/// Leaves the thread's COM apartment when dropped. Declare it before any COM
+/// object, so that it is dropped after them.
+struct ComApartment;
+
+impl Drop for ComApartment {
     fn drop(&mut self) {
         unsafe {
-            let _ = windows::Win32::Foundation::CloseHandle(self.event);
+            CoUninitialize();
         }
-    }
-}
-impl Drop for CaptureResources {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = windows::Win32::Foundation::CloseHandle(self.event);
-        }
-    }
-}
-
-fn setup_render(
-    device: &IMMDevice,
-    sample_rate: usize,
-    buffer_frames: usize,
-    channels: usize,
-) -> windows::core::Result<RenderResources> {
-    unsafe {
-        let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-        let format = make_waveformat(sample_rate, channels);
-        let hns_duration = (buffer_frames as i64 * 10_000_000) / sample_rate as i64;
-        client.Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-            hns_duration,
-            0,
-            &format.Format,
-            None,
-        )?;
-
-        let event = CreateEventW(None, false, false, PCWSTR::null())?;
-        client.SetEventHandle(event)?;
-
-        let actual_buffer_frames = client.GetBufferSize()?;
-        let render: IAudioRenderClient = client.GetService()?;
-
-        Ok(RenderResources {
-            client,
-            render,
-            event,
-            buffer_frames: actual_buffer_frames,
-            channels,
-        })
-    }
-}
-
-fn setup_capture(
-    device: &IMMDevice,
-    sample_rate: usize,
-    buffer_frames: usize,
-    channels: usize,
-) -> windows::core::Result<CaptureResources> {
-    unsafe {
-        let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-        let format = make_waveformat(sample_rate, channels);
-        let hns_duration = (buffer_frames as i64 * 10_000_000) / sample_rate as i64;
-        client.Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-            hns_duration,
-            0,
-            &format.Format,
-            None,
-        )?;
-
-        let event = CreateEventW(None, false, false, PCWSTR::null())?;
-        client.SetEventHandle(event)?;
-
-        let capture: IAudioCaptureClient = client.GetService()?;
-
-        Ok(CaptureResources {
-            client,
-            capture,
-            event,
-            channels,
-        })
     }
 }
 
@@ -297,40 +281,39 @@ struct ThreadSetup {
 
 fn audio_thread(
     setup: ThreadSetup,
-    callback: Arc<Mutex<Option<AudioCallback>>>,
-    running: Arc<AtomicBool>,
-    stream_time_bits: Arc<AtomicU32>,
+    shared: Arc<SharedStream>,
     cmd_rx: Receiver<ThreadCommand>,
     setup_tx: Sender<MKAudioResult<usize>>,
 ) {
     ensure_com_initialized();
+    let _apartment = ComApartment;
 
     let build = || -> windows::core::Result<(Option<RenderResources>, Option<CaptureResources>)> {
-        let enumerator: IMMDeviceEnumerator =
-            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
+        let enumerator = create_enumerator()?;
 
-        let render = if let Some(key) = setup.output_device_key {
+        let open = |key: usize, channels: usize| {
             let (device, _) = find_device(&enumerator, key)
                 .map_err(|_| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
-            Some(setup_render(
-                &device,
-                setup.sample_rate,
-                setup.buffer_frames,
-                setup.output_channels,
-            )?)
+            Stream::open(&device, setup.sample_rate, setup.buffer_frames, channels)
+        };
+
+        let render = if let Some(key) = setup.output_device_key {
+            let stream = open(key, setup.output_channels)?;
+            Some(RenderResources {
+                render: unsafe { stream.client.GetService()? },
+                buffer_frames: unsafe { stream.client.GetBufferSize()? },
+                stream,
+            })
         } else {
             None
         };
 
         let capture = if let Some(key) = setup.input_device_key {
-            let (device, _) = find_device(&enumerator, key)
-                .map_err(|_| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
-            Some(setup_capture(
-                &device,
-                setup.sample_rate,
-                setup.buffer_frames,
-                setup.input_channels,
-            )?)
+            let stream = open(key, setup.input_channels)?;
+            Some(CaptureResources {
+                capture: unsafe { stream.client.GetService()? },
+                stream,
+            })
         } else {
             None
         };
@@ -345,9 +328,6 @@ fn audio_thread(
                 "WASAPI stream setup failed: {}",
                 e
             ))));
-            unsafe {
-                CoUninitialize();
-            }
             return;
         }
     };
@@ -357,65 +337,49 @@ fn audio_thread(
         .map(|r| r.buffer_frames as usize)
         .unwrap_or(setup.buffer_frames);
     if setup_tx.send(Ok(actual_frames)).is_err() {
-        unsafe {
-            CoUninitialize();
-        }
         return;
     }
+
+    let clients = || {
+        let render = render.as_ref().map(|r| &r.stream.client);
+        let capture = capture.as_ref().map(|c| &c.stream.client);
+        render.into_iter().chain(capture)
+    };
 
     // Block until the first Start command (or an early shutdown/close).
     loop {
         match cmd_rx.recv() {
             Ok(ThreadCommand::Start) => break,
             Ok(ThreadCommand::Shutdown) | Err(_) => {
-                unsafe {
-                    CoUninitialize();
-                }
                 return;
             }
             Ok(ThreadCommand::Stop) => continue,
         }
     }
 
-    unsafe {
-        if let Some(r) = &render {
-            let _ = r.client.Start();
-        }
-        if let Some(c) = &capture {
-            let _ = c.client.Start();
-        }
+    for client in clients() {
+        let _ = unsafe { client.Start() };
     }
-    running.store(true, Ordering::SeqCst);
 
-    let input_channels = capture.as_ref().map(|c| c.channels).unwrap_or(0);
+    let input_channels = capture.as_ref().map(|c| c.stream.channels).unwrap_or(0);
+    // Captured samples waiting for the callback, and the block handed to it.
     let mut input_ring: Vec<f32> = Vec::new();
+    let mut input_block: Vec<f32> = Vec::new();
 
     'main: loop {
         loop {
             match cmd_rx.try_recv() {
                 Ok(ThreadCommand::Stop) => {
-                    unsafe {
-                        if let Some(r) = &render {
-                            let _ = r.client.Stop();
-                        }
-                        if let Some(c) = &capture {
-                            let _ = c.client.Stop();
-                        }
+                    for client in clients() {
+                        let _ = unsafe { client.Stop() };
                     }
-                    running.store(false, Ordering::SeqCst);
 
                     loop {
                         match cmd_rx.recv() {
                             Ok(ThreadCommand::Start) => {
-                                unsafe {
-                                    if let Some(r) = &render {
-                                        let _ = r.client.Start();
-                                    }
-                                    if let Some(c) = &capture {
-                                        let _ = c.client.Start();
-                                    }
+                                for client in clients() {
+                                    let _ = unsafe { client.Start() };
                                 }
-                                running.store(true, Ordering::SeqCst);
                                 break;
                             }
                             Ok(ThreadCommand::Shutdown) | Err(_) => break 'main,
@@ -449,7 +413,7 @@ fn audio_thread(
                         break;
                     }
 
-                    let count = frames_available as usize * c.channels;
+                    let count = frames_available as usize * c.stream.channels;
                     if (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 {
                         input_ring.extend(std::iter::repeat_n(0.0, count));
                     } else {
@@ -464,10 +428,10 @@ fn audio_thread(
 
         if let Some(r) = &render {
             unsafe {
-                let padding = r.client.GetCurrentPadding().unwrap_or(0);
+                let padding = r.stream.client.GetCurrentPadding().unwrap_or(0);
                 let available = r.buffer_frames.saturating_sub(padding);
                 if available == 0 {
-                    let _ = WaitForSingleObject(r.event, 20);
+                    let _ = WaitForSingleObject(r.stream.event, 20);
                     continue;
                 }
 
@@ -476,78 +440,37 @@ fn audio_thread(
                 };
                 let frames = available as usize;
                 let out_slice =
-                    std::slice::from_raw_parts_mut(out_ptr as *mut f32, frames * r.channels);
+                    std::slice::from_raw_parts_mut(out_ptr as *mut f32, frames * r.stream.channels);
 
                 let needed_in = frames * input_channels;
-                let input_slice: Vec<f32> = if input_channels > 0 {
-                    if input_ring.len() >= needed_in {
-                        input_ring.drain(0..needed_in).collect()
-                    } else {
-                        vec![0.0; needed_in]
-                    }
+                input_block.clear();
+                if input_ring.len() >= needed_in {
+                    input_block.extend(input_ring.drain(..needed_in));
                 } else {
-                    Vec::new()
-                };
-
-                let stream_time = f32::from_bits(stream_time_bits.load(Ordering::Relaxed));
-                invoke_callback(
-                    &callback,
-                    &running,
-                    out_slice,
-                    &input_slice,
-                    frames,
-                    stream_time,
-                    StreamStatus::default(),
-                );
-                stream_time_bits.store(
-                    (stream_time + frames as f32 / setup.sample_rate as f32).to_bits(),
-                    Ordering::Relaxed,
-                );
+                    input_block.resize(needed_in, 0.0);
+                }
+                shared.render(out_slice, &input_block, frames, StreamStatus::default());
 
                 let _ = r.render.ReleaseBuffer(available, 0);
-                let _ = WaitForSingleObject(r.event, 2000);
+                let _ = WaitForSingleObject(r.stream.event, 2000);
             }
         } else if let Some(c) = &capture {
             let chunk_frames = setup.buffer_frames;
             let needed = chunk_frames * input_channels;
             if input_ring.len() >= needed {
-                let chunk: Vec<f32> = input_ring.drain(0..needed).collect();
-                let stream_time = f32::from_bits(stream_time_bits.load(Ordering::Relaxed));
-                invoke_callback(
-                    &callback,
-                    &running,
-                    &mut [],
-                    &chunk,
-                    chunk_frames,
-                    stream_time,
-                    StreamStatus::default(),
-                );
-                stream_time_bits.store(
-                    (stream_time + chunk_frames as f32 / setup.sample_rate as f32).to_bits(),
-                    Ordering::Relaxed,
-                );
+                input_block.clear();
+                input_block.extend(input_ring.drain(..needed));
+                shared.render(&mut [], &input_block, chunk_frames, StreamStatus::default());
             } else {
                 unsafe {
-                    let _ = WaitForSingleObject(c.event, 20);
+                    let _ = WaitForSingleObject(c.stream.event, 20);
                 }
             }
         }
     }
 
-    unsafe {
-        if let Some(r) = &render {
-            let _ = r.client.Stop();
-        }
-        if let Some(c) = &capture {
-            let _ = c.client.Stop();
-        }
-    }
-    running.store(false, Ordering::SeqCst);
-
-    drop(render);
-    drop(capture);
-    unsafe {
-        CoUninitialize();
+    for client in clients() {
+        let _ = unsafe { client.Stop() };
     }
 }
 
@@ -559,9 +482,7 @@ struct StreamHandle {
 pub(crate) struct WasapiBackend {
     state: StreamState,
     handle: Option<StreamHandle>,
-    callback: Arc<Mutex<Option<AudioCallback>>>,
-    running: Arc<AtomicBool>,
-    stream_time_bits: Arc<AtomicU32>,
+    shared: Arc<SharedStream>,
     buffer_frames: usize,
     number_of_buffers: usize,
 }
@@ -571,9 +492,7 @@ impl WasapiBackend {
         Self {
             state: StreamState::Closed,
             handle: None,
-            callback: Arc::new(Mutex::new(None)),
-            running: Arc::new(AtomicBool::new(false)),
-            stream_time_bits: Arc::new(AtomicU32::new(0)),
+            shared: Arc::new(SharedStream::default()),
             buffer_frames: 256,
             number_of_buffers: 2,
         }
@@ -583,9 +502,7 @@ impl WasapiBackend {
 impl Backend for WasapiBackend {
     fn device_ids(&self) -> Vec<usize> {
         ensure_com_initialized();
-        let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
-            (unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) })
-        else {
+        let Ok(enumerator) = create_enumerator() else {
             return Vec::new();
         };
         enumerate_all(&enumerator)
@@ -596,26 +513,12 @@ impl Backend for WasapiBackend {
 
     fn device_info(&self, device_id: usize) -> MKAudioResult<DeviceInfo> {
         ensure_com_initialized();
-        let enumerator: IMMDeviceEnumerator = check(
-            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) },
-            "CoCreateInstance(MMDeviceEnumerator)",
-        )?;
+        let enumerator = check(create_enumerator(), "CoCreateInstance(MMDeviceEnumerator)")?;
         let (device, flow) = find_device(&enumerator, device_id)?;
 
         let name = device_friendly_name(&device);
         let (channels, sample_rate) = device_mix_format(&device);
         let is_output = flow == eRender;
-
-        let default_output = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
-            .ok()
-            .and_then(|d| unsafe { d.GetId() }.ok())
-            .and_then(|id| unsafe { id.to_string() }.ok())
-            .map(|s| device_key(&s));
-        let default_input = unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eConsole) }
-            .ok()
-            .and_then(|d| unsafe { d.GetId() }.ok())
-            .and_then(|id| unsafe { id.to_string() }.ok())
-            .map(|s| device_key(&s));
 
         Ok(DeviceInfo {
             id: device_id,
@@ -623,41 +526,27 @@ impl Backend for WasapiBackend {
             output_channels: if is_output { channels } else { 0 },
             input_channels: if !is_output { channels } else { 0 },
             duplex_channels: 0,
-            is_default_output: default_output == Some(device_id),
-            is_default_input: default_input == Some(device_id),
+            is_default_output: default_device(&enumerator, eRender) == Some(device_id),
+            is_default_input: default_device(&enumerator, eCapture) == Some(device_id),
             sample_rates: vec![sample_rate],
             preferred_sample_rate: sample_rate,
-            native_formats: vec![SampleFormat::Float32, SampleFormat::Float64],
+            native_formats: vec![SampleFormat::Float32],
         })
     }
 
     fn default_output_device(&self) -> usize {
         ensure_com_initialized();
-        let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
-            (unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) })
-        else {
-            return 0;
-        };
-        unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+        create_enumerator()
             .ok()
-            .and_then(|d| unsafe { d.GetId() }.ok())
-            .and_then(|id| unsafe { id.to_string() }.ok())
-            .map(|s| device_key(&s))
+            .and_then(|enumerator| default_device(&enumerator, eRender))
             .unwrap_or(0)
     }
 
     fn default_input_device(&self) -> usize {
         ensure_com_initialized();
-        let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
-            (unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) })
-        else {
-            return 0;
-        };
-        unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eConsole) }
+        create_enumerator()
             .ok()
-            .and_then(|d| unsafe { d.GetId() }.ok())
-            .and_then(|id| unsafe { id.to_string() }.ok())
-            .map(|s| device_key(&s))
+            .and_then(|enumerator| default_device(&enumerator, eCapture))
             .unwrap_or(0)
     }
 
@@ -686,33 +575,21 @@ impl Backend for WasapiBackend {
         let (cmd_tx, cmd_rx) = channel::<ThreadCommand>();
         let (setup_tx, setup_rx) = channel::<MKAudioResult<usize>>();
 
-        let callback_arc = self.callback.clone();
-        let running = self.running.clone();
-        let stream_time_bits = self.stream_time_bits.clone();
+        let shared = self.shared.clone();
+        shared.open(callback, sample_rate);
 
-        *self.callback.lock().unwrap() = Some(callback);
-
-        let join_handle = std::thread::spawn(move || {
-            audio_thread(
-                setup,
-                callback_arc,
-                running,
-                stream_time_bits,
-                cmd_rx,
-                setup_tx,
-            )
-        });
+        let join_handle = std::thread::spawn(move || audio_thread(setup, shared, cmd_rx, setup_tx));
 
         let actual_frames = match setup_rx.recv() {
             Ok(Ok(frames)) => frames,
             Ok(Err(e)) => {
                 let _ = join_handle.join();
-                *self.callback.lock().unwrap() = None;
+                self.shared.close();
                 return Err(e);
             }
             Err(_) => {
                 let _ = join_handle.join();
-                *self.callback.lock().unwrap() = None;
+                self.shared.close();
                 return Err(MKAudioError::DriverError(
                     "WASAPI setup thread exited unexpectedly".into(),
                 ));
@@ -726,8 +603,6 @@ impl Backend for WasapiBackend {
         self.buffer_frames = actual_frames;
         self.number_of_buffers = options.number_of_buffers.max(2);
         self.state = StreamState::Stopped;
-        self.stream_time_bits
-            .store(0.0f32.to_bits(), Ordering::SeqCst);
 
         Ok(actual_frames)
     }
@@ -740,6 +615,7 @@ impl Backend for WasapiBackend {
             return Err(MKAudioError::InvalidUse("Stream is already running".into()));
         }
 
+        self.shared.set_running(true);
         if let Some(handle) = &self.handle {
             let _ = handle.cmd_tx.send(ThreadCommand::Start);
         }
@@ -752,6 +628,7 @@ impl Backend for WasapiBackend {
             return Err(MKAudioError::InvalidUse("Stream is not running".into()));
         }
 
+        self.shared.set_running(false);
         if let Some(handle) = &self.handle {
             let _ = handle.cmd_tx.send(ThreadCommand::Stop);
         }
@@ -764,6 +641,7 @@ impl Backend for WasapiBackend {
             return;
         }
 
+        self.shared.set_running(false);
         if let Some(mut handle) = self.handle.take() {
             let _ = handle.cmd_tx.send(ThreadCommand::Shutdown);
             if let Some(join_handle) = handle.join_handle.take() {
@@ -772,15 +650,15 @@ impl Backend for WasapiBackend {
         }
 
         self.state = StreamState::Closed;
-        *self.callback.lock().unwrap() = None;
+        self.shared.close();
     }
 
     fn is_running(&self) -> bool {
-        self.state == StreamState::Running
+        self.state == StreamState::Running && self.shared.is_running()
     }
 
     fn stream_time(&self) -> f32 {
-        f32::from_bits(self.stream_time_bits.load(Ordering::SeqCst))
+        self.shared.time()
     }
 
     fn latency_samples(&self) -> usize {

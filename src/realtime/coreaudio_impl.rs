@@ -9,16 +9,13 @@
 //! into the AUHAL-provided buffer.
 
 use std::ffi::c_void;
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, AtomicU32, Ordering},
-};
+use std::sync::Arc;
 
 use coreaudio_sys::*;
 
 use super::{
-    AudioCallback, Backend, DeviceInfo, MKAudioError, MKAudioResult, SampleFormat, StreamOptions,
-    StreamParameters, StreamState, StreamStatus, invoke_callback,
+    AudioCallback, Backend, DeviceInfo, MKAudioError, MKAudioResult, SampleFormat, SharedStream,
+    StreamOptions, StreamParameters, StreamState, StreamStatus,
 };
 use crate::macos_util::cfstring_to_string;
 
@@ -198,7 +195,7 @@ fn make_asbd(sample_rate: usize, channels: usize) -> AudioStreamBasicDescription
         mFramesPerPacket: 1,
         mBytesPerFrame: bytes_per_frame,
         mChannelsPerFrame: channels as UInt32,
-        mBitsPerChannel: 64,
+        mBitsPerChannel: 8 * std::mem::size_of::<f32>() as UInt32,
         mReserved: 0,
     }
 }
@@ -209,13 +206,45 @@ fn make_asbd(sample_rate: usize, channels: usize) -> AudioStreamBasicDescription
 /// there.
 struct RenderContext {
     unit: AudioUnit,
-    callback: Arc<Mutex<Option<AudioCallback>>>,
-    running: Arc<AtomicBool>,
-    stream_time_bits: Arc<AtomicU32>,
-    sample_rate: usize,
+    shared: Arc<SharedStream>,
     input_channels: usize,
-    input_enabled: bool,
     input_scratch: Vec<f32>,
+}
+
+impl RenderContext {
+    /// Pull the captured input for this cycle into `input_scratch`, returning
+    /// the number of samples.
+    unsafe fn capture(
+        &mut self,
+        io_action_flags: *mut AudioUnitRenderActionFlags,
+        in_time_stamp: *const AudioTimeStamp,
+        in_number_frames: UInt32,
+    ) -> Result<usize, OSStatus> {
+        let needed = in_number_frames as usize * self.input_channels;
+        if self.input_scratch.len() < needed {
+            self.input_scratch.resize(needed, 0.0);
+        }
+
+        let mut input_list = AudioBufferList {
+            mNumberBuffers: 1,
+            mBuffers: [AudioBuffer {
+                mNumberChannels: self.input_channels as UInt32,
+                mDataByteSize: (needed * std::mem::size_of::<f32>()) as UInt32,
+                mData: self.input_scratch.as_mut_ptr() as *mut c_void,
+            }],
+        };
+        let status = unsafe {
+            AudioUnitRender(
+                self.unit,
+                io_action_flags,
+                in_time_stamp,
+                1,
+                in_number_frames,
+                &mut input_list,
+            )
+        };
+        if status == 0 { Ok(needed) } else { Err(status) }
+    }
 }
 
 unsafe extern "C" fn render_proc(
@@ -230,57 +259,24 @@ unsafe extern "C" fn render_proc(
         let ctx = &mut *(in_ref_con as *mut RenderContext);
         let frames = in_number_frames as usize;
 
-        if ctx.input_enabled && !ctx.input_scratch.is_empty() {
-            let needed = frames * ctx.input_channels;
-            if ctx.input_scratch.len() < needed {
-                ctx.input_scratch.resize(needed, 0.0);
-            }
-
-            let mut input_list = AudioBufferList {
-                mNumberBuffers: 1,
-                mBuffers: [AudioBuffer {
-                    mNumberChannels: ctx.input_channels as UInt32,
-                    mDataByteSize: (needed * std::mem::size_of::<f32>()) as UInt32,
-                    mData: ctx.input_scratch.as_mut_ptr() as *mut c_void,
-                }],
-            };
-            let status = AudioUnitRender(
-                ctx.unit,
-                io_action_flags,
-                in_time_stamp,
-                1,
-                in_number_frames,
-                &mut input_list,
-            );
-            if status != 0 {
-                ctx.input_scratch[..needed].fill(0.0);
-            }
+        if ctx.input_channels > 0
+            && ctx
+                .capture(io_action_flags, in_time_stamp, in_number_frames)
+                .is_err()
+        {
+            ctx.input_scratch.fill(0.0);
         }
 
         let out_buffer = &mut (*io_data).mBuffers[0];
         let out_len = (out_buffer.mDataByteSize as usize) / std::mem::size_of::<f32>();
         let output_slice = std::slice::from_raw_parts_mut(out_buffer.mData as *mut f32, out_len);
-        let input_slice: &[f32] = if ctx.input_enabled {
-            &ctx.input_scratch[..frames * ctx.input_channels]
-        } else {
-            &[]
-        };
 
-        let stream_time = f32::from_bits(ctx.stream_time_bits.load(Ordering::Relaxed));
-        invoke_callback(
-            &ctx.callback,
-            &ctx.running,
+        ctx.shared.render(
             output_slice,
-            input_slice,
+            &ctx.input_scratch[..frames * ctx.input_channels],
             frames,
-            stream_time,
             StreamStatus::default(),
         );
-        ctx.stream_time_bits.store(
-            (stream_time + frames as f32 / ctx.sample_rate as f32).to_bits(),
-            Ordering::Relaxed,
-        );
-
         0
     }
 }
@@ -299,59 +295,85 @@ unsafe extern "C" fn input_only_proc(
 ) -> OSStatus {
     unsafe {
         let ctx = &mut *(in_ref_con as *mut RenderContext);
-        let frames = in_number_frames as usize;
-        let needed = frames * ctx.input_channels;
-        if ctx.input_scratch.len() < needed {
-            ctx.input_scratch.resize(needed, 0.0);
-        }
-
-        let mut input_list = AudioBufferList {
-            mNumberBuffers: 1,
-            mBuffers: [AudioBuffer {
-                mNumberChannels: ctx.input_channels as UInt32,
-                mDataByteSize: (needed * std::mem::size_of::<f32>()) as UInt32,
-                mData: ctx.input_scratch.as_mut_ptr() as *mut c_void,
-            }],
+        let captured = match ctx.capture(io_action_flags, in_time_stamp, in_number_frames) {
+            Ok(captured) => captured,
+            Err(status) => return status,
         };
-        let status = AudioUnitRender(
-            ctx.unit,
-            io_action_flags,
-            in_time_stamp,
-            1,
-            in_number_frames,
-            &mut input_list,
-        );
-        if status != 0 {
-            return status;
-        }
 
-        let stream_time = f32::from_bits(ctx.stream_time_bits.load(Ordering::Relaxed));
-        invoke_callback(
-            &ctx.callback,
-            &ctx.running,
+        ctx.shared.render(
             &mut [],
-            &ctx.input_scratch[..needed],
-            frames,
-            stream_time,
+            &ctx.input_scratch[..captured],
+            in_number_frames as usize,
             StreamStatus::default(),
         );
-        ctx.stream_time_bits.store(
-            (stream_time + frames as f32 / ctx.sample_rate as f32).to_bits(),
-            Ordering::Relaxed,
-        );
-
         0
+    }
+}
+
+/// An AUHAL instance, disposed of when dropped.
+struct OutputUnit(AudioUnit);
+
+impl OutputUnit {
+    fn new() -> MKAudioResult<Self> {
+        let description = AudioComponentDescription {
+            componentType: kAudioUnitType_Output,
+            componentSubType: kAudioUnitSubType_HALOutput,
+            componentManufacturer: kAudioUnitManufacturer_Apple,
+            componentFlags: 0,
+            componentFlagsMask: 0,
+        };
+        unsafe {
+            let component = AudioComponentFindNext(std::ptr::null_mut(), &description);
+            if component.is_null() {
+                return Err(MKAudioError::DriverError("no AUHAL component found".into()));
+            }
+
+            let mut unit: AudioUnit = std::ptr::null_mut();
+            check(
+                AudioComponentInstanceNew(component, &mut unit),
+                "AudioComponentInstanceNew",
+            )?;
+            Ok(Self(unit))
+        }
+    }
+
+    /// Set a property to a value of the type that CoreAudio expects for it.
+    fn set<T>(
+        &self,
+        property: u32,
+        scope: u32,
+        element: AudioUnitElement,
+        value: &T,
+        what: &str,
+    ) -> MKAudioResult<()> {
+        let status = unsafe {
+            AudioUnitSetProperty(
+                self.0,
+                property as AudioUnitPropertyID,
+                scope as AudioUnitScope,
+                element,
+                value as *const T as *const c_void,
+                std::mem::size_of::<T>() as UInt32,
+            )
+        };
+        check(status, what)
+    }
+}
+
+impl Drop for OutputUnit {
+    fn drop(&mut self) {
+        unsafe {
+            AudioUnitUninitialize(self.0);
+            AudioComponentInstanceDispose(self.0);
+        }
     }
 }
 
 pub(crate) struct CoreAudioBackend {
     state: StreamState,
-    unit: AudioUnit,
+    unit: Option<OutputUnit>,
     ctx_ptr: *mut RenderContext,
-    callback: Arc<Mutex<Option<AudioCallback>>>,
-    running: Arc<AtomicBool>,
-    stream_time_bits: Arc<AtomicU32>,
-    sample_rate: usize,
+    shared: Arc<SharedStream>,
     buffer_frames: usize,
     number_of_buffers: usize,
 }
@@ -365,12 +387,9 @@ impl CoreAudioBackend {
     pub fn new() -> Self {
         Self {
             state: StreamState::Closed,
-            unit: std::ptr::null_mut(),
+            unit: None,
             ctx_ptr: std::ptr::null_mut(),
-            callback: Arc::new(Mutex::new(None)),
-            running: Arc::new(AtomicBool::new(false)),
-            stream_time_bits: Arc::new(AtomicU32::new(0)),
-            sample_rate: 44100,
+            shared: Arc::new(SharedStream::default()),
             buffer_frames: 256,
             number_of_buffers: 2,
         }
@@ -405,7 +424,7 @@ impl Backend for CoreAudioBackend {
             is_default_input: id == default_device(kAudioHardwarePropertyDefaultInputDevice),
             sample_rates: vec![sample_rate],
             preferred_sample_rate: sample_rate,
-            native_formats: vec![SampleFormat::Float32, SampleFormat::Float64],
+            native_formats: vec![SampleFormat::Float32],
         })
     }
 
@@ -447,202 +466,133 @@ impl Backend for CoreAudioBackend {
         let output_channels = output_params.map(|p| p.num_channels).unwrap_or(0);
         let input_channels = input_params.map(|p| p.num_channels).unwrap_or(0);
 
+        // Disposed of by any early return below.
+        let unit = OutputUnit::new()?;
+
+        const OUTPUT_BUS: AudioUnitElement = 0;
+        const INPUT_BUS: AudioUnitElement = 1;
+
+        unit.set(
+            kAudioOutputUnitProperty_EnableIO,
+            kAudioUnitScope_Input,
+            INPUT_BUS,
+            &UInt32::from(input_channels > 0),
+            "EnableIO(input)",
+        )?;
+        unit.set(
+            kAudioOutputUnitProperty_EnableIO,
+            kAudioUnitScope_Output,
+            OUTPUT_BUS,
+            &UInt32::from(output_channels > 0),
+            "EnableIO(output)",
+        )?;
+        unit.set(
+            kAudioOutputUnitProperty_CurrentDevice,
+            kAudioUnitScope_Global,
+            0,
+            &device_id,
+            "CurrentDevice",
+        )?;
+
+        // Request the hardware buffer size; the device may adjust it.
+        let mut actual_frames = buffer_frames as UInt32;
+        let frame_address = property_address(
+            kAudioDevicePropertyBufferFrameSize,
+            kAudioObjectPropertyScopeGlobal,
+        );
         unsafe {
-            let description = AudioComponentDescription {
-                componentType: kAudioUnitType_Output,
-                componentSubType: kAudioUnitSubType_HALOutput,
-                componentManufacturer: kAudioUnitManufacturer_Apple,
-                componentFlags: 0,
-                componentFlagsMask: 0,
-            };
-
-            let component = AudioComponentFindNext(std::ptr::null_mut(), &description);
-            if component.is_null() {
-                return Err(MKAudioError::DriverError("no AUHAL component found".into()));
-            }
-
-            let mut unit: AudioUnit = std::ptr::null_mut();
-            check(
-                AudioComponentInstanceNew(component, &mut unit),
-                "AudioComponentInstanceNew",
-            )?;
-
-            let enable: UInt32 = 1;
-            let disable: UInt32 = 0;
-
-            check(
-                AudioUnitSetProperty(
-                    unit,
-                    kAudioOutputUnitProperty_EnableIO as AudioUnitPropertyID,
-                    kAudioUnitScope_Input as AudioUnitScope,
-                    1,
-                    (if input_channels > 0 {
-                        &enable
-                    } else {
-                        &disable
-                    }) as *const UInt32 as *const c_void,
-                    std::mem::size_of::<UInt32>() as UInt32,
-                ),
-                "EnableIO(input)",
-            )?;
-            check(
-                AudioUnitSetProperty(
-                    unit,
-                    kAudioOutputUnitProperty_EnableIO as AudioUnitPropertyID,
-                    kAudioUnitScope_Output as AudioUnitScope,
-                    0,
-                    (if output_channels > 0 {
-                        &enable
-                    } else {
-                        &disable
-                    }) as *const UInt32 as *const c_void,
-                    std::mem::size_of::<UInt32>() as UInt32,
-                ),
-                "EnableIO(output)",
-            )?;
-
-            check(
-                AudioUnitSetProperty(
-                    unit,
-                    kAudioOutputUnitProperty_CurrentDevice as AudioUnitPropertyID,
-                    kAudioUnitScope_Global as AudioUnitScope,
-                    0,
-                    &device_id as *const AudioDeviceID as *const c_void,
-                    std::mem::size_of::<AudioDeviceID>() as UInt32,
-                ),
-                "CurrentDevice",
-            )?;
-
-            // Request the hardware buffer size; the device may adjust it.
-            let mut requested_frames = buffer_frames as UInt32;
-            let frame_address = property_address(
-                kAudioDevicePropertyBufferFrameSize,
-                kAudioObjectPropertyScopeGlobal,
-            );
+            let mut size = std::mem::size_of::<UInt32>() as UInt32;
             let _ = AudioObjectSetPropertyData(
                 device_id,
                 &frame_address,
                 0,
                 std::ptr::null(),
-                std::mem::size_of::<UInt32>() as UInt32,
-                &requested_frames as *const UInt32 as *const c_void,
+                size,
+                &actual_frames as *const UInt32 as *const c_void,
             );
-            let mut size = std::mem::size_of::<UInt32>() as UInt32;
             let _ = AudioObjectGetPropertyData(
                 device_id,
                 &frame_address,
                 0,
                 std::ptr::null(),
                 &mut size,
-                &mut requested_frames as *mut UInt32 as *mut c_void,
+                &mut actual_frames as *mut UInt32 as *mut c_void,
             );
-            let actual_frames = requested_frames as usize;
-
-            check(
-                AudioUnitSetProperty(
-                    unit,
-                    kAudioUnitProperty_MaximumFramesPerSlice as AudioUnitPropertyID,
-                    kAudioUnitScope_Global as AudioUnitScope,
-                    0,
-                    &requested_frames as *const UInt32 as *const c_void,
-                    std::mem::size_of::<UInt32>() as UInt32,
-                ),
-                "MaximumFramesPerSlice",
-            )?;
-
-            if output_channels > 0 {
-                let asbd = make_asbd(sample_rate, output_channels);
-                check(
-                    AudioUnitSetProperty(
-                        unit,
-                        kAudioUnitProperty_StreamFormat as AudioUnitPropertyID,
-                        kAudioUnitScope_Input as AudioUnitScope,
-                        0,
-                        &asbd as *const AudioStreamBasicDescription as *const c_void,
-                        std::mem::size_of::<AudioStreamBasicDescription>() as UInt32,
-                    ),
-                    "StreamFormat(output)",
-                )?;
-            }
-            if input_channels > 0 {
-                let asbd = make_asbd(sample_rate, input_channels);
-                check(
-                    AudioUnitSetProperty(
-                        unit,
-                        kAudioUnitProperty_StreamFormat as AudioUnitPropertyID,
-                        kAudioUnitScope_Output as AudioUnitScope,
-                        1,
-                        &asbd as *const AudioStreamBasicDescription as *const c_void,
-                        std::mem::size_of::<AudioStreamBasicDescription>() as UInt32,
-                    ),
-                    "StreamFormat(input)",
-                )?;
-            }
-
-            let ctx = Box::new(RenderContext {
-                unit,
-                callback: self.callback.clone(),
-                running: self.running.clone(),
-                stream_time_bits: self.stream_time_bits.clone(),
-                sample_rate,
-                input_channels,
-                input_enabled: input_channels > 0,
-                input_scratch: vec![0.0; actual_frames * input_channels.max(1)],
-            });
-            let ctx_ptr = Box::into_raw(ctx);
-
-            if output_channels > 0 {
-                let render_callback = AURenderCallbackStruct {
-                    inputProc: Some(render_proc),
-                    inputProcRefCon: ctx_ptr as *mut c_void,
-                };
-                check(
-                    AudioUnitSetProperty(
-                        unit,
-                        kAudioUnitProperty_SetRenderCallback as AudioUnitPropertyID,
-                        kAudioUnitScope_Input as AudioUnitScope,
-                        0,
-                        &render_callback as *const AURenderCallbackStruct as *const c_void,
-                        std::mem::size_of::<AURenderCallbackStruct>() as UInt32,
-                    ),
-                    "SetRenderCallback",
-                )?;
-            } else if input_channels > 0 {
-                let input_callback = AURenderCallbackStruct {
-                    inputProc: Some(input_only_proc),
-                    inputProcRefCon: ctx_ptr as *mut c_void,
-                };
-                check(
-                    AudioUnitSetProperty(
-                        unit,
-                        kAudioOutputUnitProperty_SetInputCallback as AudioUnitPropertyID,
-                        kAudioUnitScope_Global as AudioUnitScope,
-                        0,
-                        &input_callback as *const AURenderCallbackStruct as *const c_void,
-                        std::mem::size_of::<AURenderCallbackStruct>() as UInt32,
-                    ),
-                    "SetInputCallback",
-                )?;
-            }
-
-            if let Err(e) = check(AudioUnitInitialize(unit), "AudioUnitInitialize") {
-                drop(Box::from_raw(ctx_ptr));
-                AudioComponentInstanceDispose(unit);
-                return Err(e);
-            }
-
-            self.unit = unit;
-            self.ctx_ptr = ctx_ptr;
-            self.sample_rate = sample_rate;
-            self.buffer_frames = actual_frames;
-            self.number_of_buffers = options.number_of_buffers.max(2);
-            self.state = StreamState::Stopped;
-            self.stream_time_bits
-                .store(0.0f32.to_bits(), Ordering::SeqCst);
-            *self.callback.lock().unwrap() = Some(callback);
-
-            Ok(actual_frames)
         }
+        unit.set(
+            kAudioUnitProperty_MaximumFramesPerSlice,
+            kAudioUnitScope_Global,
+            0,
+            &actual_frames,
+            "MaximumFramesPerSlice",
+        )?;
+        let actual_frames = actual_frames as usize;
+
+        // The unit converts between these and the device's own format.
+        if output_channels > 0 {
+            unit.set(
+                kAudioUnitProperty_StreamFormat,
+                kAudioUnitScope_Input,
+                OUTPUT_BUS,
+                &make_asbd(sample_rate, output_channels),
+                "StreamFormat(output)",
+            )?;
+        }
+        if input_channels > 0 {
+            unit.set(
+                kAudioUnitProperty_StreamFormat,
+                kAudioUnitScope_Output,
+                INPUT_BUS,
+                &make_asbd(sample_rate, input_channels),
+                "StreamFormat(input)",
+            )?;
+        }
+
+        let mut ctx = Box::new(RenderContext {
+            unit: unit.0,
+            shared: self.shared.clone(),
+            input_channels,
+            input_scratch: vec![0.0; actual_frames * input_channels],
+        });
+        let ref_con = &mut *ctx as *mut RenderContext as *mut c_void;
+
+        if output_channels > 0 {
+            unit.set(
+                kAudioUnitProperty_SetRenderCallback,
+                kAudioUnitScope_Input,
+                OUTPUT_BUS,
+                &AURenderCallbackStruct {
+                    inputProc: Some(render_proc),
+                    inputProcRefCon: ref_con,
+                },
+                "SetRenderCallback",
+            )?;
+        } else {
+            unit.set(
+                kAudioOutputUnitProperty_SetInputCallback,
+                kAudioUnitScope_Global,
+                0,
+                &AURenderCallbackStruct {
+                    inputProc: Some(input_only_proc),
+                    inputProcRefCon: ref_con,
+                },
+                "SetInputCallback",
+            )?;
+        }
+
+        check(
+            unsafe { AudioUnitInitialize(unit.0) },
+            "AudioUnitInitialize",
+        )?;
+
+        self.unit = Some(unit);
+        self.ctx_ptr = Box::into_raw(ctx);
+        self.buffer_frames = actual_frames;
+        self.number_of_buffers = options.number_of_buffers.max(2);
+        self.state = StreamState::Stopped;
+        self.shared.open(callback, sample_rate);
+
+        Ok(actual_frames)
     }
 
     fn start(&mut self) -> MKAudioResult<()> {
@@ -653,10 +603,18 @@ impl Backend for CoreAudioBackend {
             return Err(MKAudioError::InvalidUse("Stream is already running".into()));
         }
 
-        unsafe {
-            check(AudioOutputUnitStart(self.unit), "AudioOutputUnitStart")?;
+        let Some(unit) = &self.unit else {
+            return Err(MKAudioError::InvalidUse("Stream is not open".into()));
+        };
+        self.shared.set_running(true);
+        let result = check(
+            unsafe { AudioOutputUnitStart(unit.0) },
+            "AudioOutputUnitStart",
+        );
+        if result.is_err() {
+            self.shared.set_running(false);
+            return result;
         }
-        self.running.store(true, Ordering::SeqCst);
         self.state = StreamState::Running;
         Ok(())
     }
@@ -666,10 +624,13 @@ impl Backend for CoreAudioBackend {
             return Err(MKAudioError::InvalidUse("Stream is not running".into()));
         }
 
-        unsafe {
-            check(AudioOutputUnitStop(self.unit), "AudioOutputUnitStop")?;
+        if let Some(unit) = &self.unit {
+            check(
+                unsafe { AudioOutputUnitStop(unit.0) },
+                "AudioOutputUnitStop",
+            )?;
         }
-        self.running.store(false, Ordering::SeqCst);
+        self.shared.set_running(false);
         self.state = StreamState::Stopped;
         Ok(())
     }
@@ -682,26 +643,22 @@ impl Backend for CoreAudioBackend {
             let _ = self.stop();
         }
 
-        unsafe {
-            AudioUnitUninitialize(self.unit);
-            AudioComponentInstanceDispose(self.unit);
-            if !self.ctx_ptr.is_null() {
-                drop(Box::from_raw(self.ctx_ptr));
-            }
+        // The unit goes first: its callback uses the context.
+        self.unit = None;
+        if !self.ctx_ptr.is_null() {
+            drop(unsafe { Box::from_raw(self.ctx_ptr) });
         }
-
-        self.unit = std::ptr::null_mut();
         self.ctx_ptr = std::ptr::null_mut();
         self.state = StreamState::Closed;
-        *self.callback.lock().unwrap() = None;
+        self.shared.close();
     }
 
     fn is_running(&self) -> bool {
-        self.state == StreamState::Running
+        self.state == StreamState::Running && self.shared.is_running()
     }
 
     fn stream_time(&self) -> f32 {
-        f32::from_bits(self.stream_time_bits.load(Ordering::SeqCst))
+        self.shared.time()
     }
 
     fn latency_samples(&self) -> usize {

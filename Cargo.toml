@@ -2,7 +2,7 @@
 name = "mkaudiolibrary"
 description = "Modular audio processing library including MKAU plugin format based on Rust."
 license = "MIT"
-version = "2.1.0"
+version = "3.0.0"
 edition = "2024"
 documentation = "https://docs.rs/mkaudiolibrary"
 readme = "README.md"
@@ -31,13 +31,13 @@ sim-neon = ["sim"]
 [dependencies]
 libloading = "0.9"
 no_denormals = "0.3"
-mkmidilibrary = { version = "0.2", optional = true }
+mkmidilibrary = { version = "0.3", optional = true }
 # Plugin-GUI framework (widget tree, geometry, paint commands, and the
 # PluginEditor/EditorHost parent-window-embedding traits) - a better fit
 # than a general-purpose windowing crate since it's built for hosted
 # plugin editors (VST3/AU/MKAP), not standalone application windows.
-mkapk-core = { version = "0.1", optional = true }
-mkapk-host = { version = "0.1", optional = true }
+mkapk-core = { version = "0.2", optional = true }
+mkapk-host = { version = "0.2", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 coreaudio-sys = { version = "0.2.18", optional = true }
@@ -62,3 +62,15 @@ windows = { version = "0.62", features = [
 # via the `midi` feature) requires; alsa-sys uses a native `links` key, so
 # only one version can appear in the whole dependency graph at once.
 alsa = { version = "0.9", optional = true }
+
+[[example]]
+name = "au_host_test"
+required-features = ["au"]
+
+[[example]]
+name = "realtime_tone"
+required-features = ["realtime"]
+
+[[example]]
+name = "vst3_host_test"
+required-features = ["vst3"]

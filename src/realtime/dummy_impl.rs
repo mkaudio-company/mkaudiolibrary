@@ -4,14 +4,11 @@
 //! and as the fallback when an `Api` variant has no real backend compiled in
 //! for the current platform (e.g. requesting `Api::Jack` on macOS).
 
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, AtomicU32, Ordering},
-};
+use std::sync::Arc;
 
 use super::{
-    AudioCallback, Backend, DeviceInfo, MKAudioError, MKAudioResult, StreamOptions,
-    StreamParameters, StreamState, StreamStatus, invoke_callback,
+    AudioCallback, Backend, DeviceInfo, MKAudioError, MKAudioResult, SharedStream, StreamOptions,
+    StreamParameters, StreamState, StreamStatus,
 };
 
 pub(crate) struct DummyBackend {
@@ -21,9 +18,7 @@ pub(crate) struct DummyBackend {
     output_channels: usize,
     input_channels: usize,
     number_of_buffers: usize,
-    callback: Arc<Mutex<Option<AudioCallback>>>,
-    running: Arc<AtomicBool>,
-    stream_time_bits: Arc<AtomicU32>,
+    shared: Arc<SharedStream>,
     thread_handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -36,9 +31,7 @@ impl DummyBackend {
             output_channels: 0,
             input_channels: 0,
             number_of_buffers: 2,
-            callback: Arc::new(Mutex::new(None)),
-            running: Arc::new(AtomicBool::new(false)),
-            stream_time_bits: Arc::new(AtomicU32::new(0)),
+            shared: Arc::new(SharedStream::default()),
             thread_handle: None,
         }
     }
@@ -66,7 +59,7 @@ impl Backend for DummyBackend {
             is_default_input: true,
             sample_rates: vec![44100, 48000, 96000],
             preferred_sample_rate: 44100,
-            native_formats: vec![super::SampleFormat::Float32, super::SampleFormat::Float64],
+            native_formats: vec![super::SampleFormat::Float32],
         })
     }
 
@@ -95,7 +88,7 @@ impl Backend for DummyBackend {
         self.output_channels = output_params.map(|p| p.num_channels).unwrap_or(0);
         self.input_channels = input_params.map(|p| p.num_channels).unwrap_or(0);
         self.number_of_buffers = options.number_of_buffers.max(2);
-        *self.callback.lock().unwrap() = Some(callback);
+        self.shared.open(callback, sample_rate);
         self.state = StreamState::Stopped;
 
         Ok(buffer_frames)
@@ -110,13 +103,9 @@ impl Backend for DummyBackend {
         }
 
         self.state = StreamState::Running;
-        self.running.store(true, Ordering::SeqCst);
-        self.stream_time_bits
-            .store(0.0f32.to_bits(), Ordering::SeqCst);
+        self.shared.set_running(true);
 
-        let callback = self.callback.clone();
-        let running = self.running.clone();
-        let stream_time_bits = self.stream_time_bits.clone();
+        let shared = self.shared.clone();
         let sample_rate = self.sample_rate;
         let buffer_frames = self.buffer_frames;
         let output_channels = self.output_channels;
@@ -128,21 +117,8 @@ impl Backend for DummyBackend {
             let input = vec![0.0f32; buffer_frames * input_channels];
             let mut output = vec![0.0f32; buffer_frames * output_channels];
 
-            while running.load(Ordering::SeqCst) {
-                let stream_time = f32::from_bits(stream_time_bits.load(Ordering::SeqCst));
-                invoke_callback(
-                    &callback,
-                    &running,
-                    &mut output,
-                    &input,
-                    buffer_frames,
-                    stream_time,
-                    StreamStatus::default(),
-                );
-                stream_time_bits.store(
-                    (stream_time + buffer_frames as f32 / sample_rate as f32).to_bits(),
-                    Ordering::SeqCst,
-                );
+            while shared.is_running() {
+                shared.render(&mut output, &input, buffer_frames, StreamStatus::default());
                 std::thread::sleep(frame_duration);
             }
         }));
@@ -155,7 +131,7 @@ impl Backend for DummyBackend {
             return Err(MKAudioError::InvalidUse("Stream is not running".into()));
         }
 
-        self.running.store(false, Ordering::SeqCst);
+        self.shared.set_running(false);
         if let Some(handle) = self.thread_handle.take() {
             let _ = handle.join();
         }
@@ -169,15 +145,15 @@ impl Backend for DummyBackend {
             let _ = self.stop();
         }
         self.state = StreamState::Closed;
-        *self.callback.lock().unwrap() = None;
+        self.shared.close();
     }
 
     fn is_running(&self) -> bool {
-        self.state == StreamState::Running
+        self.state == StreamState::Running && self.shared.is_running()
     }
 
     fn stream_time(&self) -> f32 {
-        f32::from_bits(self.stream_time_bits.load(Ordering::SeqCst))
+        self.shared.time()
     }
 
     fn latency_samples(&self) -> usize {

@@ -44,12 +44,9 @@ pub const BJT_2N3904: BjtParams = BjtParams {
 ///
 /// Circuit: Vcc → Rc → Collector → BJT → Emitter → Ground.
 ///
-/// Solves `F(Vc) = Vcc - Rc*Ic(Vbe) - Vc = 0` using Newton-Raphson.
+/// The collector voltage is `Vc = Vcc - Rc*Ic(Vbe)`.
 pub struct BjtStage {
     params: BjtParams,
-    solver: NewtonSolver,
-    /// Previous collector voltage — Newton initial guess.
-    prev_vc: f32,
     /// Input gain (maps audio [-1,1] to Vbe variation around bias).
     input_gain: Parameter,
     /// Output gain scaling.
@@ -60,19 +57,23 @@ pub struct BjtStage {
 impl BjtStage {
     /// Create a BJT gain stage from the given Ebers-Moll model parameters.
     pub fn new(params: BjtParams) -> Self {
-        let initial_vc = params.vcc * 0.5;
         Self {
             params,
-            solver: NewtonSolver {
-                max_iterations: 4,
-                tolerance: 1e-4,
-                voltage_clamp: 500.0,
-            },
-            prev_vc: initial_vc,
             input_gain: Parameter::new(0.05), // small signal around bias
             output_gain: Parameter::new(1.0),
             sample_rate: 44100.0,
         }
+    }
+
+    /// Set the input gain, which maps a full-scale input to a base swing in volts
+    /// (smoothed).
+    pub fn set_input_gain(&mut self, gain: f32) {
+        self.input_gain.set(gain);
+    }
+
+    /// Set the output gain (smoothed).
+    pub fn set_output_gain(&mut self, gain: f32) {
+        self.output_gain.set(gain);
     }
 
     /// Collector current: `Ic = beta * Is * (exp(Vbe/Vt) - 1)`.
@@ -83,57 +84,22 @@ impl BjtStage {
         self.params.beta * self.params.is * (exp_val - 1.0)
     }
 
-    /// Derivative of Ic with respect to Vbe.
-    /// `dIc/dVbe = beta * Is / Vt * exp(Vbe/Vt)`
+    /// Collector voltage for a given Vbe: `Vc = Vcc - Rc*Ic(Vbe)`.
+    ///
+    /// In the forward-active region `Ic` doesn't depend on `Vc`. Saturation is
+    /// modeled by limiting `Vc` to the supply range.
     #[inline]
-    #[allow(dead_code)]
-    fn collector_current_derivative_vbe(&self, vbe: f32) -> f32 {
-        let exponent = vbe / self.params.vt;
-        let exp_val = simd_exp(ScalarFloat(exponent)).0;
-        self.params.beta * self.params.is / self.params.vt * exp_val
-    }
-
-    /// Solve for collector voltage given Vbe.
-    ///
-    /// F(Vc) = Vcc - Rc*Ic(Vbe) - Vc = 0
-    ///
-    /// Since Ic depends on Vbe (not Vc directly in forward-active),
-    /// the Newton equation simplifies. However we keep the solver for
-    /// consistency and to handle saturation-region clamping gracefully.
-    ///
-    /// F'(Vc) = -1  (Ic is independent of Vc in forward-active)
-    #[inline]
-    fn solve_collector_voltage(&mut self, vbe: f32) -> f32 {
+    fn collector_voltage(&self, vbe: f32) -> f32 {
         let vcc = self.params.vcc;
-        let rc = self.params.rc;
-        let initial_guess = self.prev_vc;
-
-        let vc = self.solver.solve(initial_guess, |vc| {
-            let ic = self.collector_current(vbe);
-            // Clamp Ic to prevent negative Vc (saturation)
-            let ic = ic.max(0.0).min(vcc / rc);
-
-            // F(Vc) = Vcc - Rc*Ic - Vc
-            let f = vcc - rc * ic - vc;
-            // F'(Vc) = -1 (Ic doesn't depend on Vc in forward-active)
-            let f_prime = -1.0;
-
-            (f, f_prime)
-        });
-
-        // Clamp to valid range [0, Vcc]
-        let vc = vc.clamp(0.0, vcc);
-        self.prev_vc = vc;
-        vc
+        (vcc - self.params.rc * self.collector_current(vbe)).clamp(0.0, vcc)
     }
 }
 
 impl CircuitComponent for BjtStage {
     fn prepare(&mut self, sample_rate: f32) {
         self.sample_rate = sample_rate;
-        self.prev_vc = self.params.vcc * 0.5;
-        self.input_gain.reset(0.05);
-        self.output_gain.reset(1.0);
+        self.input_gain.reset(self.input_gain.target);
+        self.output_gain.reset(self.output_gain.target);
     }
 
     fn process_block(&mut self, input: &[f32], output: &mut [f32]) {
@@ -149,7 +115,7 @@ impl CircuitComponent for BjtStage {
             let vbe = vbias + input[i] * self.input_gain.value;
 
             // Solve for collector voltage
-            let vc = self.solve_collector_voltage(vbe);
+            let vc = self.collector_voltage(vbe);
 
             // Normalize: center around quiescent collector voltage, scale to [-1,1]
             let vc_quiescent = vcc * 0.5;
@@ -219,16 +185,23 @@ impl MosfetStage {
         let initial_vd = params.vdd * 0.5;
         Self {
             params,
-            solver: NewtonSolver {
-                max_iterations: 4,
-                tolerance: 1e-4,
-                voltage_clamp: 500.0,
-            },
+            solver: NewtonSolver::default(),
             prev_vd: initial_vd,
             input_gain: Parameter::new(0.5),
             output_gain: Parameter::new(1.0),
             sample_rate: 44100.0,
         }
+    }
+
+    /// Set the input gain, which maps a full-scale input to a gate swing in volts
+    /// (smoothed).
+    pub fn set_input_gain(&mut self, gain: f32) {
+        self.input_gain.set(gain);
+    }
+
+    /// Set the output gain (smoothed).
+    pub fn set_output_gain(&mut self, gain: f32) {
+        self.output_gain.set(gain);
     }
 
     /// Drain current in saturation: `Id = (k/2) * max(0, Vgs - Vth)^2`.
@@ -309,8 +282,8 @@ impl CircuitComponent for MosfetStage {
     fn prepare(&mut self, sample_rate: f32) {
         self.sample_rate = sample_rate;
         self.prev_vd = self.params.vdd * 0.5;
-        self.input_gain.reset(0.5);
-        self.output_gain.reset(1.0);
+        self.input_gain.reset(self.input_gain.target);
+        self.output_gain.reset(self.output_gain.target);
     }
 
     fn process_block(&mut self, input: &[f32], output: &mut [f32]) {

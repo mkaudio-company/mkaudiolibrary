@@ -6,19 +6,34 @@
 
 use super::traits::SimdFloat;
 
-/// Largest lane count among the backends in this module (AVX2 = 8); sized
-/// generously so the horizontal-sum scratch buffer in [`dot`] never
-/// overflows regardless of which `S` is monomorphized.
+/// Largest lane count among the backends in this module (AVX-512 = 16), so
+/// the horizontal-sum scratch buffer in [`dot`] never overflows regardless of
+/// which `S` is monomorphized.
 const MAX_WIDTH: usize = 16;
 
 /// Sum of `a[i] * b[i]` over the shared length of `a` and `b`.
 #[inline(always)]
 pub fn dot<S: SimdFloat>(a: &[f32], b: &[f32]) -> f32 {
+    /// Independent running sums. A multiply-add takes several cycles, but a
+    /// new one can start every cycle as long as it needn't wait for the last.
+    const UNROLL: usize = 4;
+
     let len = a.len().min(b.len());
     let chunks = len / S::WIDTH;
+    let unrolled = chunks / UNROLL * UNROLL;
 
-    let mut acc = S::zero();
-    for i in 0..chunks {
+    let mut sums = [S::zero(); UNROLL];
+    for i in (0..unrolled).step_by(UNROLL) {
+        for (j, sum) in sums.iter_mut().enumerate() {
+            unsafe {
+                let va = S::load(a.as_ptr().add((i + j) * S::WIDTH));
+                let vb = S::load(b.as_ptr().add((i + j) * S::WIDTH));
+                *sum = va.fma(vb, *sum);
+            }
+        }
+    }
+    let mut acc = sums[0].add(sums[1]).add(sums[2].add(sums[3]));
+    for i in unrolled..chunks {
         unsafe {
             let va = S::load(a.as_ptr().add(i * S::WIDTH));
             let vb = S::load(b.as_ptr().add(i * S::WIDTH));

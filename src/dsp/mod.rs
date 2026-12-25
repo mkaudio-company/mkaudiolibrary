@@ -73,6 +73,7 @@ mod convolution;
 mod delay;
 mod dynamics;
 pub mod fir;
+mod history;
 pub mod iir;
 mod oversampling;
 /// One-pole smoothed `f32` parameter ([`parameter::Parameter`]), used

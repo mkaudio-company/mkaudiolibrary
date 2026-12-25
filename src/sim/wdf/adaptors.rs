@@ -171,6 +171,28 @@ impl<A: WdfComponent, B: WdfComponent> SeriesAdaptor<A, B> {
         self.b_right = self.right.reflected();
         self.b_left + self.b_right
     }
+
+    /// Process one sample with this adaptor as the root of the tree, driven by
+    /// an ideal voltage source.
+    ///
+    /// # Arguments
+    /// * `voltage` - Source voltage
+    ///
+    /// # Returns
+    /// The voltage across the right child.
+    #[inline]
+    pub fn drive(&mut self, voltage: f32) -> f32 {
+        // Ideal voltage source: a = Vs - b
+        let b = self.reflected_cached();
+        let diff = voltage - 2.0 * b;
+        let a_right = self.b_right + (1.0 - self.gamma) * diff;
+
+        self.left.incident(self.b_left + self.gamma * diff);
+        self.right.incident(a_right);
+
+        // V = a + b
+        a_right + self.b_right
+    }
 }
 
 // ---------------------------------------------------------------------------

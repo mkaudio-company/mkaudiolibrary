@@ -31,3 +31,16 @@ pub mod mel;
 pub mod stft;
 
 pub use complex::Complex64;
+
+/// Correlate `signal` with a complex kernel whose first element is aligned
+/// with sample `start`. Samples outside of the signal count as zero.
+fn correlate_at(signal: &[f32], re: &[f32], im: &[f32], start: isize) -> Complex64 {
+    let skipped = start.min(0).unsigned_abs().min(re.len());
+    let start = (start.max(0) as usize).min(signal.len());
+    let end = (start + re.len() - skipped).min(signal.len());
+    let segment = &signal[start..end];
+    Complex64::new(
+        crate::simd::dot(segment, &re[skipped..]),
+        crate::simd::dot(segment, &im[skipped..]),
+    )
+}

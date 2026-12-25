@@ -10,7 +10,7 @@ pub enum BiquadType {
     LowPass,
     /// 2nd-order highpass (12dB/octave rolloff below `freq`).
     HighPass,
-    /// Constant skirt gain bandpass centered at `freq`, width set by `q`.
+    /// Bandpass with 0 dB peak gain centered at `freq`, width set by `q`.
     BandPass,
     /// Narrow band-reject (notch) filter centered at `freq`, width set by `q`.
     Notch,
@@ -28,7 +28,8 @@ pub enum BiquadType {
 ///
 /// Direct Form II Transposed is used because it only needs two state
 /// variables and is well-behaved numerically under coefficient modulation,
-/// making it safe to retune (e.g. sweep a filter cutoff) between blocks.
+/// making it safe to retune (e.g. sweep a filter cutoff) between blocks with
+/// [`Biquad::set`].
 ///
 /// # Transfer Function
 ///
@@ -64,61 +65,25 @@ impl Biquad {
         let alpha = sin_w / (2.0 * q);
         let a = 10.0f32.powf(gain_db / 40.0);
 
-        let (b0, b1, b2, a0, a1, a2) = match kind {
+        // Shared by every type but the peak and the shelves.
+        let poles = [1.0 + alpha, -2.0 * cos_w, 1.0 - alpha];
+
+        let ([b0, b1, b2], [a0, a1, a2]) = match kind {
             BiquadType::LowPass => {
-                let b1 = 1.0 - cos_w;
-                let b0 = b1 * 0.5;
-                let b2 = b0;
-                let a0 = 1.0 + alpha;
-                let a1 = -2.0 * cos_w;
-                let a2 = 1.0 - alpha;
-                (b0, b1, b2, a0, a1, a2)
+                let b = 1.0 - cos_w;
+                ([b * 0.5, b, b * 0.5], poles)
             }
             BiquadType::HighPass => {
-                let b0 = (1.0 + cos_w) * 0.5;
-                let b1 = -(1.0 + cos_w);
-                let b2 = b0;
-                let a0 = 1.0 + alpha;
-                let a1 = -2.0 * cos_w;
-                let a2 = 1.0 - alpha;
-                (b0, b1, b2, a0, a1, a2)
+                let b = 1.0 + cos_w;
+                ([b * 0.5, -b, b * 0.5], poles)
             }
-            BiquadType::BandPass => {
-                let b0 = alpha;
-                let b1 = 0.0;
-                let b2 = -alpha;
-                let a0 = 1.0 + alpha;
-                let a1 = -2.0 * cos_w;
-                let a2 = 1.0 - alpha;
-                (b0, b1, b2, a0, a1, a2)
-            }
-            BiquadType::Notch => {
-                let b0 = 1.0;
-                let b1 = -2.0 * cos_w;
-                let b2 = 1.0;
-                let a0 = 1.0 + alpha;
-                let a1 = -2.0 * cos_w;
-                let a2 = 1.0 - alpha;
-                (b0, b1, b2, a0, a1, a2)
-            }
-            BiquadType::AllPass => {
-                let b0 = 1.0 - alpha;
-                let b1 = -2.0 * cos_w;
-                let b2 = 1.0 + alpha;
-                let a0 = 1.0 + alpha;
-                let a1 = -2.0 * cos_w;
-                let a2 = 1.0 - alpha;
-                (b0, b1, b2, a0, a1, a2)
-            }
-            BiquadType::Peak => {
-                let b0 = 1.0 + alpha * a;
-                let b1 = -2.0 * cos_w;
-                let b2 = 1.0 - alpha * a;
-                let a0 = 1.0 + alpha / a;
-                let a1 = -2.0 * cos_w;
-                let a2 = 1.0 - alpha / a;
-                (b0, b1, b2, a0, a1, a2)
-            }
+            BiquadType::BandPass => ([alpha, 0.0, -alpha], poles),
+            BiquadType::Notch => ([1.0, -2.0 * cos_w, 1.0], poles),
+            BiquadType::AllPass => ([1.0 - alpha, -2.0 * cos_w, 1.0 + alpha], poles),
+            BiquadType::Peak => (
+                [1.0 + alpha * a, -2.0 * cos_w, 1.0 - alpha * a],
+                [1.0 + alpha / a, -2.0 * cos_w, 1.0 - alpha / a],
+            ),
             BiquadType::LowShelf => {
                 let sqrt_a = a.sqrt();
                 let two_sqrt_a_alpha = 2.0 * sqrt_a * alpha;
@@ -128,7 +93,7 @@ impl Biquad {
                 let a0 = (a + 1.0) + (a - 1.0) * cos_w + two_sqrt_a_alpha;
                 let a1 = -2.0 * ((a - 1.0) + (a + 1.0) * cos_w);
                 let a2 = (a + 1.0) + (a - 1.0) * cos_w - two_sqrt_a_alpha;
-                (b0, b1, b2, a0, a1, a2)
+                ([b0, b1, b2], [a0, a1, a2])
             }
             BiquadType::HighShelf => {
                 let sqrt_a = a.sqrt();
@@ -139,19 +104,36 @@ impl Biquad {
                 let a0 = (a + 1.0) - (a - 1.0) * cos_w + two_sqrt_a_alpha;
                 let a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cos_w);
                 let a2 = (a + 1.0) - (a - 1.0) * cos_w - two_sqrt_a_alpha;
-                (b0, b1, b2, a0, a1, a2)
+                ([b0, b1, b2], [a0, a1, a2])
             }
         };
 
-        Self {
-            b0: b0 / a0,
-            b1: b1 / a0,
-            b2: b2 / a0,
-            a1: a1 / a0,
-            a2: a2 / a0,
-            z1: 0.0,
-            z2: 0.0,
-        }
+        Self::from_coefficients(b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
+    }
+
+    /// Redesign the section while keeping its state, so a parameter change
+    /// doesn't interrupt the signal.
+    ///
+    /// See [`Biquad::new`] for the arguments.
+    pub fn set(&mut self, kind: BiquadType, sample_rate: f32, freq: f32, q: f32, gain_db: f32) {
+        *self = Self {
+            z1: self.z1,
+            z2: self.z2,
+            ..Self::new(kind, sample_rate, freq, q, gain_db)
+        };
+    }
+
+    /// Gain at `freq` Hz as a linear ratio, e.g. for drawing a response curve.
+    pub fn magnitude(&self, sample_rate: f32, freq: f32) -> f32 {
+        // Evaluate the transfer function on the unit circle.
+        let omega = std::f64::consts::TAU * freq as f64 / sample_rate as f64;
+        let norm = |c0: f32, c1: f32, c2: f32| {
+            let (c0, c1, c2) = (c0 as f64, c1 as f64, c2 as f64);
+            let re = c0 + c1 * omega.cos() + c2 * (2.0 * omega).cos();
+            let im = c1 * omega.sin() + c2 * (2.0 * omega).sin();
+            re.hypot(im)
+        };
+        (norm(self.b0, self.b1, self.b2) / norm(1.0, self.a1, self.a2)) as f32
     }
 
     /// Design a biquad directly from normalized coefficients
@@ -260,6 +242,19 @@ impl IirFilter {
         }
 
         Self { sections }
+    }
+
+    /// The biquad sections, e.g. for retuning them with [`Biquad::set`].
+    pub fn sections_mut(&mut self) -> &mut [Biquad] {
+        &mut self.sections
+    }
+
+    /// Gain at `freq` Hz as a linear ratio, e.g. for drawing a response curve.
+    pub fn magnitude(&self, sample_rate: f32, freq: f32) -> f32 {
+        self.sections
+            .iter()
+            .map(|section| section.magnitude(sample_rate, freq))
+            .product()
     }
 
     /// Reset all sections' internal state.
@@ -380,5 +375,59 @@ mod tests {
     #[should_panic]
     fn test_butterworth_odd_order_panics() {
         let _ = IirFilter::butterworth(BiquadType::LowPass, 3, 44100.0, 1000.0);
+    }
+
+    #[test]
+    fn magnitudes_match_the_design() {
+        let sr = 48_000.0;
+        let at = |kind, gain_db, freq| {
+            Biquad::new(kind, sr, 1_000.0, 0.707_106_77, gain_db).magnitude(sr, freq)
+        };
+        for (kind, gain_db, freq, expected) in [
+            (BiquadType::LowPass, 0.0, 1.0, 1.0),
+            (
+                BiquadType::LowPass,
+                0.0,
+                1_000.0,
+                std::f32::consts::FRAC_1_SQRT_2,
+            ),
+            (
+                BiquadType::HighPass,
+                0.0,
+                1_000.0,
+                std::f32::consts::FRAC_1_SQRT_2,
+            ),
+            (BiquadType::HighPass, 0.0, 23_999.0, 1.0),
+            (BiquadType::BandPass, 0.0, 1_000.0, 1.0),
+            (BiquadType::Notch, 0.0, 1_000.0, 0.0),
+            (BiquadType::AllPass, 0.0, 3_000.0, 1.0),
+            (BiquadType::Peak, 6.0, 1_000.0, 1.9953),
+            (BiquadType::Peak, 6.0, 1.0, 1.0),
+            (BiquadType::LowShelf, 6.0, 1.0, 1.9953),
+            (BiquadType::LowShelf, 6.0, 23_999.0, 1.0),
+            (BiquadType::HighShelf, 6.0, 1.0, 1.0),
+            (BiquadType::HighShelf, 6.0, 23_999.0, 1.9953),
+        ] {
+            let actual = at(kind, gain_db, freq);
+            assert!(
+                (actual - expected).abs() < 2e-3,
+                "{kind:?} at {freq} Hz: {actual} vs {expected}"
+            );
+        }
+        let cascade = IirFilter::butterworth(BiquadType::LowPass, 8, sr, 1_000.0);
+        assert!((cascade.magnitude(sr, 1_000.0) - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3);
+    }
+
+    #[test]
+    fn set_keeps_the_signal_going() {
+        let mut filter = Biquad::new(BiquadType::LowPass, 48_000.0, 1_000.0, 0.7, 0.0);
+        for _ in 0..1_000 {
+            filter.process(1.0);
+        }
+        filter.set(BiquadType::LowPass, 48_000.0, 1_100.0, 0.7, 0.0);
+        // A small transient is inherent; starting over would drop to 0.
+        for _ in 0..1_000 {
+            assert!((filter.process(1.0) - 1.0).abs() < 0.2);
+        }
     }
 }

@@ -3,8 +3,7 @@
 
 use crate::dsp::parameter::Parameter;
 use crate::sim::components::CircuitComponent;
-use crate::sim::core::solver::NewtonSolver;
-use crate::simd::generic::{ScalarFloat, simd_exp};
+use crate::sim::core::shockley::{diode_pair_voltage, diode_voltage};
 
 /// Diode parameters for the Shockley equation: I = Is * (exp(V/(n*Vt)) - 1).
 #[derive(Clone, Debug)]
@@ -38,9 +37,53 @@ pub const DIODE_LED: DiodeParams = DiodeParams {
     vt: 0.0258,
 };
 
-// ---------------------------------------------------------------------------
-// DiodeClipper
-// ---------------------------------------------------------------------------
+/// Everything the two clippers have in common; they differ in how they turn a
+/// source voltage into a diode voltage.
+struct ClipperStage {
+    params: DiodeParams,
+    /// Load resistance (ohms).
+    resistance: f32,
+    /// Smoothed threshold parameter (voltage scale).
+    threshold: Parameter,
+}
+
+impl ClipperStage {
+    fn new(params: DiodeParams, resistance: f32) -> Self {
+        Self {
+            params,
+            resistance,
+            threshold: Parameter::new(1.0),
+        }
+    }
+
+    fn prepare(&mut self) {
+        self.threshold.reset(self.threshold.target);
+    }
+
+    /// Clip a block with `solve(source, resistance, is, n * vt)`.
+    #[inline]
+    fn process_block(
+        &mut self,
+        input: &[f32],
+        output: &mut [f32],
+        solve: impl Fn(f32, f32, f32, f32) -> f32,
+    ) {
+        let is = self.params.is;
+        let n_vt = self.params.n * self.params.vt;
+
+        for (sample_in, sample_out) in input.iter().zip(output) {
+            self.threshold.step();
+
+            // Scale input to voltage range (threshold controls the voltage swing)
+            let scale = self.threshold.value;
+            let vd = solve(sample_in * scale, self.resistance, is, n_vt);
+
+            // Normalize output back to audio range
+            let out = if scale.abs() > 1e-12 { vd / scale } else { 0.0 };
+            *sample_out = out.clamp(-1.0, 1.0);
+        }
+    }
+}
 
 /// Single diode clipper circuit.
 ///
@@ -49,113 +92,43 @@ pub const DIODE_LED: DiodeParams = DiodeParams {
 /// Solves `F(Vd) = (Vin - Vd)/R - Is*(exp(Vd/(n*Vt)) - 1) = 0` per sample
 /// using Newton-Raphson.
 pub struct DiodeClipper {
-    params: DiodeParams,
-    solver: NewtonSolver,
-    /// Load resistance (ohms).
-    resistance: f32,
-    /// Smoothed threshold parameter (voltage scale).
-    threshold: Parameter,
-    /// Previous diode voltage — used as Newton initial guess.
-    prev_voltage: f32,
-    sample_rate: f32,
+    stage: ClipperStage,
 }
 
 impl DiodeClipper {
     /// Create a new diode clipper with the given diode model and load resistance.
     pub fn new(params: DiodeParams, resistance: f32) -> Self {
         Self {
-            params,
-            solver: NewtonSolver {
-                max_iterations: 4,
-                tolerance: 1e-4,
-                voltage_clamp: 500.0,
-            },
-            resistance,
-            threshold: Parameter::new(1.0),
-            prev_voltage: 0.0,
-            sample_rate: 44100.0,
+            stage: ClipperStage::new(params, resistance),
         }
     }
 
     /// Set the threshold parameter (scales the input voltage range).
     pub fn set_threshold(&mut self, value: f32) {
-        self.threshold.set(value);
+        self.stage.threshold.set(value);
     }
 
     /// Evaluate the Shockley diode current: I = Is * (exp(V/(n*Vt)) - 1).
-    #[inline]
     #[cfg(test)]
     fn diode_current(&self, vd: f32) -> f32 {
-        let exponent = vd / (self.params.n * self.params.vt);
-        let exp_val = simd_exp(ScalarFloat(exponent)).0;
-        self.params.is * (exp_val - 1.0)
-    }
-
-    /// Solve for the diode voltage given an input voltage.
-    ///
-    /// F(Vd) = (Vin - Vd)/R - Is*(exp(Vd/(n*Vt)) - 1) = 0
-    /// F'(Vd) = -1/R - Is/(n*Vt) * exp(Vd/(n*Vt))
-    #[inline]
-    fn solve_diode_voltage(&mut self, vin: f32) -> f32 {
-        let r = self.resistance;
-        let is = self.params.is;
-        let n_vt = self.params.n * self.params.vt;
-        let initial_guess = self.prev_voltage;
-
-        let vd = self.solver.solve(initial_guess, |vd| {
-            let exponent = vd / n_vt;
-            let exp_val = simd_exp(ScalarFloat(exponent)).0;
-
-            // F(Vd) = (Vin - Vd)/R - Is*(exp(Vd/(n*Vt)) - 1)
-            let f = (vin - vd) / r - is * (exp_val - 1.0);
-            // F'(Vd) = -1/R - Is/(n*Vt) * exp(Vd/(n*Vt))
-            let f_prime = -1.0 / r - is / n_vt * exp_val;
-
-            (f, f_prime)
-        });
-
-        self.prev_voltage = vd;
-        vd
+        let params = &self.stage.params;
+        params.is * ((vd / (params.n * params.vt)).exp() - 1.0)
     }
 }
 
 impl CircuitComponent for DiodeClipper {
-    fn prepare(&mut self, sample_rate: f32) {
-        self.sample_rate = sample_rate;
-        self.prev_voltage = 0.0;
-        self.threshold.reset(1.0);
+    fn prepare(&mut self, _sample_rate: f32) {
+        self.stage.prepare();
     }
 
     fn process_block(&mut self, input: &[f32], output: &mut [f32]) {
-        let len = input.len().min(output.len());
-
-        for i in 0..len {
-            self.threshold.step();
-
-            // Scale input to voltage range (threshold controls the voltage swing)
-            let vin = input[i] * self.threshold.value;
-
-            // Solve for diode voltage
-            let vd = self.solve_diode_voltage(vin);
-
-            // Normalize output back to audio range
-            let out = if self.threshold.value.abs() > 1e-12 {
-                vd / self.threshold.value
-            } else {
-                0.0
-            };
-            output[i] = out.clamp(-1.0, 1.0);
-        }
+        self.stage.process_block(input, output, diode_voltage);
     }
 
     fn update_parameters(&mut self) {
         // Parameters are smoothed per-sample in process_block
     }
 }
-
-// ---------------------------------------------------------------------------
-// AntiParallelDiodeClipper
-// ---------------------------------------------------------------------------
 
 /// Anti-parallel diode clipper (two diodes in opposite directions).
 ///
@@ -164,97 +137,30 @@ impl CircuitComponent for DiodeClipper {
 ///
 /// Solves `F(Vd) = (Vin - Vd)/R - 2*Is*sinh(Vd/(n*Vt)) = 0`.
 pub struct AntiParallelDiodeClipper {
-    params: DiodeParams,
-    solver: NewtonSolver,
-    /// Load resistance (ohms).
-    resistance: f32,
-    /// Smoothed threshold parameter (voltage scale).
-    threshold: Parameter,
-    /// Previous diode voltage — used as Newton initial guess.
-    prev_voltage: f32,
-    sample_rate: f32,
+    stage: ClipperStage,
 }
 
 impl AntiParallelDiodeClipper {
     /// Create a new anti-parallel diode clipper.
     pub fn new(params: DiodeParams, resistance: f32) -> Self {
         Self {
-            params,
-            solver: NewtonSolver {
-                max_iterations: 4,
-                tolerance: 1e-4,
-                voltage_clamp: 500.0,
-            },
-            resistance,
-            threshold: Parameter::new(1.0),
-            prev_voltage: 0.0,
-            sample_rate: 44100.0,
+            stage: ClipperStage::new(params, resistance),
         }
     }
 
     /// Set the threshold parameter (scales the input voltage range).
     pub fn set_threshold(&mut self, value: f32) {
-        self.threshold.set(value);
-    }
-
-    /// Solve for the diode voltage given an input voltage.
-    ///
-    /// F(Vd) = (Vin - Vd)/R - 2*Is*sinh(Vd/(n*Vt)) = 0
-    /// F'(Vd) = -1/R - 2*Is/(n*Vt) * cosh(Vd/(n*Vt))
-    ///
-    /// sinh(x) = (exp(x) - exp(-x)) / 2
-    /// cosh(x) = (exp(x) + exp(-x)) / 2
-    #[inline]
-    fn solve_diode_voltage(&mut self, vin: f32) -> f32 {
-        let r = self.resistance;
-        let is = self.params.is;
-        let n_vt = self.params.n * self.params.vt;
-        let initial_guess = self.prev_voltage;
-
-        let vd = self.solver.solve(initial_guess, |vd| {
-            let exponent = vd / n_vt;
-            let exp_pos = simd_exp(ScalarFloat(exponent)).0;
-            let exp_neg = simd_exp(ScalarFloat(-exponent)).0;
-
-            let sinh_val = (exp_pos - exp_neg) * 0.5;
-            let cosh_val = (exp_pos + exp_neg) * 0.5;
-
-            // F(Vd) = (Vin - Vd)/R - 2*Is*sinh(Vd/(n*Vt))
-            let f = (vin - vd) / r - 2.0 * is * sinh_val;
-            // F'(Vd) = -1/R - 2*Is/(n*Vt) * cosh(Vd/(n*Vt))
-            let f_prime = -1.0 / r - 2.0 * is / n_vt * cosh_val;
-
-            (f, f_prime)
-        });
-
-        self.prev_voltage = vd;
-        vd
+        self.stage.threshold.set(value);
     }
 }
 
 impl CircuitComponent for AntiParallelDiodeClipper {
-    fn prepare(&mut self, sample_rate: f32) {
-        self.sample_rate = sample_rate;
-        self.prev_voltage = 0.0;
-        self.threshold.reset(1.0);
+    fn prepare(&mut self, _sample_rate: f32) {
+        self.stage.prepare();
     }
 
     fn process_block(&mut self, input: &[f32], output: &mut [f32]) {
-        let len = input.len().min(output.len());
-
-        for i in 0..len {
-            self.threshold.step();
-
-            let vin = input[i] * self.threshold.value;
-            let vd = self.solve_diode_voltage(vin);
-
-            let out = if self.threshold.value.abs() > 1e-12 {
-                vd / self.threshold.value
-            } else {
-                0.0
-            };
-            output[i] = out.clamp(-1.0, 1.0);
-        }
+        self.stage.process_block(input, output, diode_pair_voltage);
     }
 
     fn update_parameters(&mut self) {
@@ -406,9 +312,8 @@ mod tests {
     fn test_anti_parallel_clipper_symmetric() {
         // Anti-parallel diodes should produce symmetric clipping.
         let mut clipper = AntiParallelDiodeClipper::new(DIODE_SILICON.clone(), 4700.0);
-        clipper.threshold.reset(5.0); // instant set (no smoothing ramp)
-        clipper.prepare(44100.0);
-        clipper.threshold.reset(5.0); // re-set after prepare resets it
+        clipper.set_threshold(5.0);
+        clipper.prepare(44100.0); // applies the threshold at once
 
         // Process several cycles so the solver reaches steady state
         let block_size = 2048;
@@ -436,5 +341,21 @@ mod tests {
             asymmetry < 0.1,
             "anti-parallel clipping is asymmetric: pos={max_pos}, neg={max_neg}, asymmetry={asymmetry}"
         );
+    }
+
+    #[test]
+    fn quiet_signals_pass_unclipped() {
+        let input = [0.0, 0.1, 0.2, 0.3, 0.2, 0.1, -0.1, -0.3];
+        let mut single = DiodeClipper::new(DIODE_SILICON.clone(), 4700.0);
+        let mut pair = AntiParallelDiodeClipper::new(DIODE_SILICON.clone(), 4700.0);
+        let clippers: [&mut dyn CircuitComponent; 2] = [&mut single, &mut pair];
+        for clipper in clippers {
+            let mut output = [0.0; 8];
+            clipper.prepare(44100.0);
+            clipper.process_block(&input, &mut output);
+            for (x, y) in input.iter().zip(&output) {
+                assert!((x - y).abs() < 1e-3, "{x} became {y}");
+            }
+        }
     }
 }

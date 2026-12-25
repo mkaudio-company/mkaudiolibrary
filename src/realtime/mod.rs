@@ -2,7 +2,7 @@
 //!
 //! This module provides cross-platform real-time audio input/output capabilities,
 //! translated from the C++ RTAudio library design. It integrates with the library's
-//! thread-safe `Buffer` types for seamless DSP processing pipelines.
+//! `Buffer` types for seamless DSP processing pipelines.
 //!
 //! # Supported Backends
 //!
@@ -107,8 +107,8 @@ mod alsa_impl;
 
 use std::fmt;
 use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    Mutex,
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 use crate::buffer::Buffer;
@@ -177,10 +177,10 @@ pub enum SampleFormat {
     Int24,
     /// 32-bit signed integer.
     Int32,
-    /// 32-bit floating point normalized between ±1.0.
+    /// 32-bit floating point normalized between ±1.0 (this library's own format).
+    #[default]
     Float32,
     /// 64-bit floating point normalized between ±1.0.
-    #[default]
     Float64,
 }
 
@@ -238,6 +238,8 @@ pub struct StreamParameters {
     /// Number of channels to open.
     pub num_channels: usize,
     /// First channel index on the device.
+    ///
+    /// Not supported by any backend yet: streams start at the first channel.
     pub first_channel: usize,
 }
 
@@ -389,6 +391,9 @@ pub type MKAudioResult<T> = Result<T, MKAudioError>;
 /// * `1` - Stop stream and drain output
 /// * `2` - Abort stream immediately
 ///
+/// After a nonzero return value the callback isn't called again until the stream
+/// is stopped and restarted.
+///
 /// # Realtime Safety
 /// This closure runs on the platform's real-time audio thread. Avoid
 /// allocating, blocking locks, or anything else that could stall it.
@@ -466,9 +471,9 @@ fn make_backend(api: Api) -> Box<dyn Backend> {
 /// # Thread Safety
 ///
 /// The audio callback runs in a separate high-priority thread owned by the
-/// platform's audio driver. Use thread-safe types (like `Arc<Mutex<T>>` or
-/// the library's `Buffer` types) to share state between the callback and
-/// the main thread.
+/// platform's audio driver. Use thread-safe types (like atomics, or an
+/// `Arc<Mutex<T>>` that is never held for long) to share state between the
+/// callback and the main thread.
 ///
 /// # Example
 ///
@@ -735,55 +740,193 @@ pub fn stereo_callback<F>(mut processor: F) -> AudioCallback
 where
     F: FnMut(&[f32], &[f32], &mut [f32], &mut [f32], usize) + Send + 'static,
 {
+    // Left in, right in, left out, right out. Kept between calls, because the
+    // audio thread should not allocate.
+    let mut channels: [Vec<f32>; 4] = Default::default();
+
     Box::new(move |output, input, frames, _time, _status| {
+        for channel in &mut channels {
+            channel.clear();
+            channel.resize(frames, 0.0);
+        }
+        let [left_in, right_in, left_out, right_out] = &mut channels;
+
         // Deinterleave input
-        let mut left_in = vec![0.0; frames];
-        let mut right_in = vec![0.0; frames];
-        for i in 0..frames {
-            if input.len() >= (i + 1) * 2 {
-                left_in[i] = input[i * 2];
-                right_in[i] = input[i * 2 + 1];
-            }
+        for ((left, right), frame) in left_in
+            .iter_mut()
+            .zip(right_in.iter_mut())
+            .zip(input.as_chunks::<2>().0)
+        {
+            [*left, *right] = *frame;
         }
 
-        // Prepare output buffers
-        let mut left_out = vec![0.0; frames];
-        let mut right_out = vec![0.0; frames];
-
         // Process
-        processor(&left_in, &right_in, &mut left_out, &mut right_out, frames);
+        processor(left_in, right_in, left_out, right_out, frames);
 
         // Interleave output
-        for i in 0..frames {
-            if output.len() >= (i + 1) * 2 {
-                output[i * 2] = left_out[i];
-                output[i * 2 + 1] = right_out[i];
-            }
+        for ((left, right), frame) in left_out
+            .iter()
+            .zip(right_out.iter())
+            .zip(output.as_chunks_mut::<2>().0)
+        {
+            *frame = [*left, *right];
         }
 
         0
     })
 }
 
-/// Shared helper: wrap a `Mutex<Option<AudioCallback>>` invocation, used by
-/// every platform backend's real-time thread/proc to run the user callback
-/// and interpret its return code consistently.
-pub(crate) fn invoke_callback(
-    callback: &Arc<Mutex<Option<AudioCallback>>>,
-    running: &Arc<AtomicBool>,
-    output: &mut [f32],
-    input: &[f32],
-    frames: usize,
-    stream_time: f32,
-    status: StreamStatus,
-) {
-    let mut guard = callback.lock().unwrap();
-    if let Some(cb) = guard.as_mut() {
-        let result = cb(output, input, frames, stream_time, status);
-        if result != 0 {
-            running.store(false, Ordering::SeqCst);
+/// Stream state shared between a backend's control methods and its real-time
+/// audio thread.
+#[derive(Default)]
+pub(crate) struct SharedStream {
+    callback: Mutex<Option<AudioCallback>>,
+    running: AtomicBool,
+    // Counted in frames, since a running sum of seconds would drift.
+    frames: AtomicU64,
+    sample_rate: AtomicUsize,
+}
+
+impl SharedStream {
+    /// Install the callback of a newly opened stream and restart the clock.
+    pub(crate) fn open(&self, callback: AudioCallback, sample_rate: usize) {
+        *self.callback.lock().unwrap() = Some(callback);
+        self.sample_rate.store(sample_rate, Ordering::SeqCst);
+        self.frames.store(0, Ordering::SeqCst);
+    }
+
+    /// Drop the callback.
+    pub(crate) fn close(&self) {
+        *self.callback.lock().unwrap() = None;
+    }
+
+    /// Allow or stop calls to the callback. Backends set this before starting
+    /// their audio thread, so that not even the first block is missed.
+    pub(crate) fn set_running(&self, running: bool) {
+        self.running.store(running, Ordering::SeqCst);
+    }
+
+    /// Whether the stream was started and neither stopped nor ended by the
+    /// callback since.
+    pub(crate) fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
+
+    /// Seconds of audio processed since the stream was opened.
+    pub(crate) fn time(&self) -> f32 {
+        let sample_rate = self.sample_rate.load(Ordering::Relaxed).max(1);
+        (self.frames.load(Ordering::Relaxed) as f64 / sample_rate as f64) as f32
+    }
+
+    /// Run the user callback for one block on the audio thread and act on its
+    /// return code. Outputs silence if the stream isn't running.
+    pub(crate) fn render(
+        &self,
+        output: &mut [f32],
+        input: &[f32],
+        frames: usize,
+        status: StreamStatus,
+    ) {
+        let mut guard = self.callback.lock().unwrap();
+        match guard.as_mut() {
+            Some(callback) if self.is_running() => {
+                if callback(output, input, frames, self.time(), status) != 0 {
+                    self.set_running(false);
+                }
+                self.frames.fetch_add(frames as u64, Ordering::Relaxed);
+            }
+            _ => output.fill(0.0),
         }
-    } else {
-        output.fill(0.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn interleaving_round_trips() {
+        let interleaved = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let buffers = deinterleave(&interleaved, 2, 3);
+        assert_eq!(&*buffers[1], &[2.0, 4.0, 6.0]);
+        let mut output = [0.0; 6];
+        interleave(&buffers, &mut output, 3);
+        assert_eq!(output, interleaved);
+    }
+
+    #[test]
+    fn stereo_callback_splits_and_joins_the_channels() {
+        let mut callback = stereo_callback(|left_in, right_in, left_out, right_out, _| {
+            left_out.copy_from_slice(right_in);
+            right_out.copy_from_slice(left_in);
+        });
+        let mut output = [0.0; 4];
+        callback(
+            &mut output,
+            &[1.0, 2.0, 3.0, 4.0],
+            2,
+            0.0,
+            StreamStatus::default(),
+        );
+        assert_eq!(output, [2.0, 1.0, 4.0, 3.0]);
+        // Without input, none of the previous block may be left over.
+        callback(&mut output, &[], 2, 0.0, StreamStatus::default());
+        assert_eq!(output, [0.0; 4]);
+    }
+
+    #[test]
+    fn a_nonzero_return_value_ends_the_stream() {
+        let stream = SharedStream::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let callback = Box::new(
+            move |output: &mut [f32], _: &[f32], _: usize, _: f32, _: StreamStatus| {
+                output.fill(1.0);
+                counter.fetch_add(1, Ordering::SeqCst) as i32
+            },
+        );
+        stream.open(callback, 100);
+        stream.set_running(true);
+        let mut output = [0.0; 50];
+        for expected in [1.0, 1.0, 0.0] {
+            stream.render(&mut output, &[], 50, StreamStatus::default());
+            assert_eq!(output, [expected; 50]);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(stream.time(), 1.0);
+        assert!(!stream.is_running());
+    }
+
+    #[test]
+    fn dummy_stream_calls_back_until_stopped() {
+        let mut audio = Realtime::new(Some(Api::Dummy)).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let callback = Box::new(
+            move |output: &mut [f32], _: &[f32], frames: usize, _: f32, _: StreamStatus| {
+                assert_eq!(output.len(), frames * 2);
+                counter.fetch_add(1, Ordering::SeqCst);
+                0
+            },
+        );
+        audio
+            .open_stream(
+                Some(&StreamParameters::default()),
+                None,
+                48_000,
+                64,
+                callback,
+                None,
+            )
+            .unwrap();
+        audio.start_stream().unwrap();
+        while calls.load(Ordering::SeqCst) < 3 {
+            std::thread::yield_now();
+        }
+        assert!(audio.is_stream_running());
+        audio.stop_stream().unwrap();
+        assert!(!audio.is_stream_running());
+        assert!(audio.get_stream_time() >= 3.0 * 64.0 / 48_000.0);
     }
 }

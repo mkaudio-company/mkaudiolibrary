@@ -7,7 +7,7 @@
 use crate::dsp::parameter::Parameter;
 use crate::sim::components::CircuitComponent;
 use crate::sim::wdf::adaptors::SeriesAdaptor;
-use crate::sim::wdf::components::{WdfCapacitor, WdfComponent, WdfResistor};
+use crate::sim::wdf::components::{WdfCapacitor, WdfResistor};
 
 // ---------------------------------------------------------------------------
 // Resistor
@@ -19,8 +19,6 @@ use crate::sim::wdf::components::{WdfCapacitor, WdfComponent, WdfResistor};
 /// The output is scaled by the ratio `R_load / (R + R_load)` where
 /// `R_load` is a fixed reference impedance (e.g., the next stage's input impedance).
 pub struct Resistor {
-    /// The WDF resistor element.
-    wdf: WdfResistor,
     /// Load resistance for the voltage divider.
     r_load: f32,
     /// Attenuation factor: R_load / (R + R_load). Precomputed.
@@ -37,7 +35,6 @@ impl Resistor {
     pub fn new(resistance: f32, r_load: f32) -> Self {
         let atten = r_load / (resistance + r_load);
         Self {
-            wdf: WdfResistor::new(resistance),
             r_load,
             attenuation: atten,
             resistance_param: Parameter::new(resistance),
@@ -52,8 +49,9 @@ impl Resistor {
 
 impl CircuitComponent for Resistor {
     fn prepare(&mut self, _sample_rate: f32) {
-        self.resistance_param.reset(self.wdf.resistance());
-        self.attenuation = self.r_load / (self.wdf.resistance() + self.r_load);
+        let resistance = self.resistance_param.target;
+        self.resistance_param.reset(resistance);
+        self.attenuation = self.r_load / (resistance + self.r_load);
     }
 
     fn process_block(&mut self, input: &[f32], output: &mut [f32]) {
@@ -131,23 +129,7 @@ impl CircuitComponent for Capacitor {
     fn process_block(&mut self, input: &[f32], output: &mut [f32]) {
         let len = input.len().min(output.len());
         for i in 0..len {
-            // Bottom-up: get reflected wave from tree
-            let b_tree = self.adaptor.reflected_cached();
-
-            // Source: ideal voltage source with Vs = input sample.
-            // a_root = Vs - b_tree
-            let a_root = input[i] - b_tree;
-
-            // Compute output voltage across the load resistor (right child)
-            // before propagating incident waves.
-            let diff = a_root - (self.adaptor.b_left + self.adaptor.b_right);
-            let a_r = self.adaptor.b_right + (1.0 - self.adaptor.gamma) * diff;
-            let v_out = a_r + self.adaptor.b_right; // V = a + b
-
-            output[i] = v_out;
-
-            // Top-down: propagate incident waves
-            self.adaptor.incident(a_root);
+            output[i] = self.adaptor.drive(input[i]);
         }
     }
 
@@ -204,17 +186,7 @@ impl CircuitComponent for Inductor {
     fn process_block(&mut self, input: &[f32], output: &mut [f32]) {
         let len = input.len().min(output.len());
         for i in 0..len {
-            let b_tree = self.adaptor.reflected_cached();
-            let a_root = input[i] - b_tree;
-
-            // Output voltage across the load resistor (right child).
-            let diff = a_root - (self.adaptor.b_left + self.adaptor.b_right);
-            let a_r = self.adaptor.b_right + (1.0 - self.adaptor.gamma) * diff;
-            let v_out = a_r + self.adaptor.b_right;
-
-            output[i] = v_out;
-
-            self.adaptor.incident(a_root);
+            output[i] = self.adaptor.drive(input[i]);
         }
     }
 

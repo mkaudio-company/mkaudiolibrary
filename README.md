@@ -26,28 +26,28 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-mkaudiolibrary = "2.0.0"
+mkaudiolibrary = "2.1.0"
 ```
 
 For real-time audio streaming (real CoreAudio/WASAPI/ALSA backends), enable the `realtime` feature:
 
 ```toml
 [dependencies]
-mkaudiolibrary = { version = "2.0.0", features = ["realtime"] }
+mkaudiolibrary = { version = "3.0.0", features = ["realtime"] }
 ```
 
 For SIMD-accelerated DSP/TF hot paths:
 
 ```toml
 [dependencies]
-mkaudiolibrary = { version = "2.0.0", features = ["simd"] }
+mkaudiolibrary = { version = "3.0.0", features = ["simd"] }
 ```
 
 For physically-modeled analog circuit simulation (tubes, diodes, transistors, WDF networks):
 
 ```toml
 [dependencies]
-mkaudiolibrary = { version = "2.0.0", features = ["sim"] }
+mkaudiolibrary = { version = "3.0.0", features = ["sim"] }
 # or with SIMD backends for sim's internal math: "sim-avx2" / "sim-avx512" / "sim-neon"
 ```
 
@@ -55,28 +55,28 @@ For hosting third-party VST3 plugins:
 
 ```toml
 [dependencies]
-mkaudiolibrary = { version = "2.0.0", features = ["vst3"] }
+mkaudiolibrary = { version = "3.0.0", features = ["vst3"] }
 ```
 
 For hosting Audio Units (macOS only):
 
 ```toml
 [dependencies]
-mkaudiolibrary = { version = "2.0.0", features = ["au"] }
+mkaudiolibrary = { version = "3.0.0", features = ["au"] }
 ```
 
 For MIDI support with mkmidilibrary integration:
 
 ```toml
 [dependencies]
-mkaudiolibrary = { version = "2.0.0", features = ["midi"] }
+mkaudiolibrary = { version = "3.0.0", features = ["midi"] }
 ```
 
 For plugin GUI support with [mkapk](https://github.com/mkaudio-company/mkapk) integration (`mkapk-core` + `mkapk-host`):
 
 ```toml
 [dependencies]
-mkaudiolibrary = { version = "2.0.0", features = ["gui"] }
+mkaudiolibrary = { version = "3.0.0", features = ["gui"] }
 ```
 
 ## Quick Start
@@ -100,7 +100,7 @@ println!("Loaded: {} channels, {} samples, {}Hz",
 let mut buffers = audio.to_buffers();
 
 // Apply compression to each channel
-let mut comp = Compression::new(audio.sample_rate());
+let mut comp = Compression::new(audio.sample_rate() as f32);
 comp.threshold = -12.0;
 comp.ratio = 4.0;
 
@@ -196,8 +196,8 @@ For a physically-modeled alternative driven by an actual vacuum tube circuit (re
 Sample-by-sample circuit analysis for real-time filtering:
 
 - **Component library** - Resistors, capacitors, and inductors with companion model discretization
-- **Gaussian elimination** solver with partial pivoting
-- **Single preprocessing step** builds the static admittance matrix
+- **LU factorization** with partial pivoting, done once
+- **Single preprocessing step** builds and factorizes the static admittance matrix
 - **Per-sample updates** for reactive element state
 
 ```rust
@@ -208,11 +208,13 @@ let mut circuit = Circuit::new(44100.0, 2);
 circuit.add_component(Box::new(Resistor::new(1, 2, 1000.0)));   // 1kΩ
 circuit.add_component(Box::new(Capacitor::new(2, 0, 1e-6)));    // 1µF
 
-// Build Y matrix (call once before processing)
+// Build the Y matrix (call once before processing). The argument is the
+// conductance of the voltage source; its impedance is 1/10 ohm here.
 circuit.preprocess(10.0);
 
 // Process samples
 let output = circuit.process(1.0, 2);  // Input voltage, probe node 2
+// ...or whole blocks: circuit.run(&input, &mut output, 2)
 ```
 
 #### IIR/FIR Filtering
@@ -278,6 +280,7 @@ use mkaudiolibrary::dsp::{Oversampler, Saturation, resample};
 let mut os = Oversampler::new(4, 44100.0);
 let sat = Saturation::new(10.0, 10.0, 1.0, 1.0, 0.0, false);
 let wet = os.process(1.0, |x| sat.process(x));
+let latency = os.latency();    // samples to delay a parallel dry signal by
 
 // Whole-buffer FFT-based resampling (offline/analysis use)
 let input = vec![0.0f32; 1000];
@@ -336,9 +339,24 @@ if let Some(left) = audio.channel_mut(0) {
     }
 }
 
-// Save in different format
+// Save in different format (16/24/32-bit integer, or 32-bit float)
 audio.set_bit_depth(24);
 audio.save("output.aiff", FileFormat::Aiff);
+```
+
+`load` and `save` print what went wrong and return without a result. Use
+`try_load`, `try_load_bytes`, `try_save`, `try_save_bwf` and `to_bytes` to
+handle errors yourself; a failed load leaves the previous audio untouched:
+
+```rust
+use mkaudiolibrary::audiofile::{AudioFile, AudioFileError};
+
+let mut audio = AudioFile::default();
+match audio.try_load("song.wav") {
+    Ok(()) => println!("{} channels", audio.num_channel()),
+    Err(AudioFileError::Io(error)) => eprintln!("can't read the file: {error}"),
+    Err(error) => eprintln!("{error}"),
+}
 ```
 
 #### Buffer Integration
@@ -402,7 +420,7 @@ audio.save_bwf("output_bwf.wav");
 
 ### processor
 
-MKAU plugin format for modular audio processing chains. `AudioIO` is a
+MKAP plugin format for modular audio processing chains. `AudioIO` is a
 thin, non-owning view: it borrows per-channel slices from storage the
 *caller* owns for the life of the stream, rather than allocating its own
 (matching how VST3/CoreAudio hand a plugin pointers into host-owned
@@ -540,6 +558,8 @@ let mut output: Vec<&mut [f32]> = output_storage.iter_mut().map(Vec::as_mut_slic
 let mut audio = AudioIO::new(Some(&input), &mut output, None, None);
 plugin.process(&mut audio);
 ```
+
+Parameter values are normalized to `0.0..=1.0` for every format. Blocks may be of any length; those longer than the prepared block size are processed in pieces.
 
 The VST3 backend talks directly to a plugin's `IComponent`/`IAudioProcessor`/`IEditController` COM-style interfaces using hand-written vtables matching Steinberg's public ABI - no vendored SDK or C++ toolchain required. Both the VST3 and AUv2 backends negotiate 32-bit float first (this library's own native sample format, and what every VST3 plugin and most third-party AUs support), falling back to 64-bit float with a per-block conversion scratch buffer only for the plugins that require it.
 
@@ -715,9 +735,35 @@ let callback: AudioCallback = Box::new(move |output, input, frames, _, _| {
 | BWF | `.wav` | Yes | Yes | WAV with bext chunk, markers, tempo |
 | AIFF | `.aiff`, `.aif` | Yes | Yes | Uncompressed, AIFC |
 
-Supported bit depths: 8, 16, 24, 32-bit
+Supported bit depths: 8, 16, 24, 32-bit integer and 32/64-bit float for reading; everything is held as `f32`.
 
 ## Changelog
+
+### 3.0.0
+
+Fixed:
+- **Silent streams**: CoreAudio, WASAPI and ALSA streams were opened as 64-bit float while the samples were 32-bit, a leftover of the switch to `f32` in 2.1.0
+- **VST3 hosting**: `ParamValue` and `SampleRate` are `f64` in the VST3 ABI, but were declared as `f32`, so parameters read as 0. `set_parameter` now also reaches the plugin's audio processor. Dropping a plugin no longer unloads its module too early
+- **AUv2 hosting**: parameters are normalized to `0.0..=1.0` as documented (they were raw values), and every block is rendered anew instead of repeating the first one
+- **`processor::load`** keeps the plugin's library loaded; it was unloaded while the plugin was still in use
+- **`Convolution`** applied its kernel time-reversed
+- **`Delay`** rounded its length up to a power of two
+- **`Circuit`** gave wrong levels (an RC lowpass had a gain of 0.01 at DC) and NaN with inductors
+- **`Oversampler`** attenuated high frequencies by up to 24 dB. It now has a latency, see `Oversampler::latency()`
+- **`AudioFile`** reads many files it used to reject or misread (extensible WAV, odd-sized chunks, 8-bit WAV, 64-bit float, little-endian AIFC, ...)
+- **`sim`**: diode clippers muted anything too quiet to clip; diode, tube and transistor stages reset their settings in `prepare()`; `CircuitGraph` ignored all but the first input of a node, processed feedback loops several times per sample and lost their output, allocated memory on the audio thread, and dropped everything past the block size
+
+Changed:
+- A stream's callback isn't called again after it returned a nonzero value
+- `realtime::SampleFormat` defaults to `Float32`, which is what the backends use
+
+Added:
+- `AudioFile::{try_load, try_load_bytes, try_save, try_save_bwf, to_bytes}` and `AudioFileError`
+- `Compression::process`, `gain_reduction()` and `reset()` for the dynamics processors, `Circuit::{run, reset}`, `Biquad::{set, magnitude}`, `IirFilter::{sections_mut, magnitude}`, and `reset()` for `Convolution`, `Delay` and `FirFilter`
+- `tf::fft::{Fft, RealFft}`: reusable plans that don't allocate per transform
+- `set_input_gain`/`set_output_gain` for the tube and transistor stages
+
+Faster: convolution (6x), oversampling (3-7x), FFT (3x), STFT and resampling (5x), CWT (20x), and DCT, which is now `O(n log n)`
 
 ### 2.1.0
 - **`f32` throughout**: `dsp`, `processor::AudioIO`, `audiofile`, `buffer`, and the plugin hosting backends now operate on `f32` (previously `f64`), matching VST3/AU/MKAP's native sample format and `sim`'s own circuit models - removes a redundant conversion at every plugin-hosting and `sim` boundary
